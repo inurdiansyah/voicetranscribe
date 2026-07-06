@@ -1,0 +1,10 @@
+# VoiceTranscribe
+
+__pycache__/
+*.pyc
+data/transcripts.db
+data/active_job.json
+uploads/
+data/models/
+venv/
+.env
