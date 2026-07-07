@@ -1,5 +1,4 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/inurdiansyah/voicetranscribe/main/assets/icon.png" width="80" alt="VoiceTranscribe Logo"/>
   <h1>🎤 VoiceTranscribe</h1>
   <p><strong>Self-Hosted Speech-to-Text with whisper.cpp</strong></p>
   <p>Upload audio → Transcribe → Lihat hasil — semua di VPS kamu sendiri, 100% gratis & privat</p>
@@ -82,14 +81,6 @@ WantedBy=multi-user.target
 ```bash
 sudo systemctl enable --now voicetranscribe
 ```
-
-## 🖥️ Screenshots
-
-<div align="center">
-  <img src="https://raw.githubusercontent.com/inurdiansyah/voicetranscribe/main/assets/screenshot-upload.png" width="600" alt="Upload view"/>
-  <br><br>
-  <img src="https://raw.githubusercontent.com/inurdiansyah/voicetranscribe/main/assets/screenshot-result.png" width="600" alt="Result view"/>
-</div>
 
 ## 📊 Model Comparison
 
