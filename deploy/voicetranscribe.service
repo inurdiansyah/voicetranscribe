@@ -1,0 +1,16 @@
+[Unit]
+Description=VoiceTranscribe
+After=network.target
+
+[Service]
+Type=simple
+# Ganti User & path sesuai mesin. Venv: python3 -m venv venv && venv/bin/pip install -r requirements.txt
+User=%i
+WorkingDirectory=/opt/voicetranscribe
+EnvironmentFile=/opt/voicetranscribe/.env
+ExecStart=/opt/voicetranscribe/venv/bin/streamlit run app.py --server.port 8502 --server.address 127.0.0.1
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

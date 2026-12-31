@@ -1,0 +1,9 @@
+[server]
+headless = true
+address = "127.0.0.1"
+port = 8502
+maxUploadSize = 500
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false

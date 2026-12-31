@@ -35,52 +35,50 @@
 ### 1. Clone & Install
 
 ```bash
-git clone https://github.com/inurdiansyah/voicetranscribe.git
-cd voicetranscribe
-pip install streamlit pywhispercpp
+git clone https://github.com/inurdiansyah/voicetranscribe.git /opt/voicetranscribe
+cd /opt/voicetranscribe
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+cp .env.example .env && nano .env      # WAJIB isi VT_PASSWORD
 ```
 
-### 2. Download Model
+`ffmpeg` dipakai dari sistem (`apt install ffmpeg`); kalau tidak ada, otomatis pakai binary dari `imageio-ffmpeg`.
+Model (`large-v3-turbo-q5_0`, ~550 MB) diunduh otomatis ke `data/models/` saat transkripsi pertama.
+
+### 2. Jalankan
 
 ```bash
-python3 -c "
-from pywhispercpp.model import Model
-m = Model('large-v3-turbo-q5_0', n_threads=2)
-print('Model ready!')
-"
+set -a; . ./.env; set +a
+venv/bin/streamlit run app.py     # http://127.0.0.1:8502 (lihat .streamlit/config.toml)
 ```
 
-### 3. Jalankan
+### 3. Service (systemd)
 
 ```bash
-streamlit run app.py --server.port 8502 --server.headless true
+sudo cp deploy/voicetranscribe.service /etc/systemd/system/voicetranscribe@.service
+sudo systemctl enable --now voicetranscribe@$USER
 ```
 
-Buka `http://localhost:8502` di browser.
+### 4. Domain (Cloudflare Tunnel)
 
-### 4. (Opsional) Systemd Service
+Public hostname `transcriber.immersive.biz.id` → `http://localhost:8502`. Aplikasi hanya listen di 127.0.0.1;
+password via `VT_PASSWORD` (atau pasang Cloudflare Access di depannya).
 
-```ini
-# /etc/systemd/system/voicetranscribe.service
-[Unit]
-Description=VoiceTranscribe
-After=network.target
+## ⚙️ Konfigurasi (env)
 
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/opt/voicetranscribe
-ExecStart=/usr/local/bin/streamlit run app.py --server.port 8502 --server.headless true --server.address 127.0.0.1
-Restart=always
-RestartSec=5
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `VT_PASSWORD` | kosong | Password login. Kosong = tanpa login (jangan dipakai di publik) |
+| `VT_DATA_DIR` | `./data` | DB, upload, model — satu-satunya lokasi data |
+| `VT_MODEL` / `VT_MODEL_QUANT` | `large-v3-turbo` / `q5_0` | Model whisper.cpp |
+| `VT_THREADS` | `2` | Thread CPU |
+| `VT_LANGUAGE` | `id` | Bahasa audio |
 
-[Install]
-WantedBy=multi-user.target
-```
+## 🧱 Arsitektur (setelah stabilisasi)
 
-```bash
-sudo systemctl enable --now voicetranscribe
-```
+- `jobs.py`: **satu worker thread + antrean FIFO**. Banyak upload boleh, jalan satu per satu. **Stop benar-benar menghentikan** worker (di batas chunk), teks parsial tersimpan.
+- State permanen di SQLite (`status`, `last_chunk`, teks parsial). Restart service / refresh browser tidak menghilangkan progres; job yang terputus kembali ke `uploaded` dan bisa **dilanjutkan**.
+- UI Streamlit tipis: tidak ada thread yang menyentuh `st.session_state`, tidak ada file tracker global.
+- Model whisper di-load **sekali per proses**.
 
 ## 📊 Model Comparison
 
@@ -100,15 +98,14 @@ MODEL_QUAL = "q5_1"   # atau "q5_0"
 
 ```
 /opt/voicetranscribe/
-├── app.py              # Streamlit UI
-├── transcriber.py      # Whisper wrapper (chunked + resume)
-├── db.py               # SQLite CRUD
-├── audio_utils.py      # FFmpeg conversion
-├── job_tracker.py      # File-based progress tracker
-├── data/
-│   ├── transcripts.db  # SQLite database
-│   └── models/         # GGML model files
-└── uploads/            # Temporary upload files
+├── app.py              # UI Streamlit (tipis)
+├── jobs.py             # Antrean + worker + cancel
+├── transcriber.py      # whisper wrapper (chunked, resume, cache model)
+├── db.py               # SQLite + migrasi skema
+├── audio_utils.py      # ffmpeg helper
+├── config.py           # path & env
+├── deploy/             # unit systemd
+└── data/               # transcripts.db, uploads/, models/
 ```
 
 ## 🔄 Alur Kerja
@@ -120,7 +117,7 @@ Upload file (.m4a, .mp3, dll)
     ↓
 Klik "Mulai Transkripsi" atau klik dari sidebar
     ↓
-Convert ke WAV (background) + transkripsi per-chunk 30 detik
+Antre → convert ke WAV 16 kHz → transkripsi per-chunk 30 detik
     ↓
 Progress bar real-time + preview teks terus update
     ↓

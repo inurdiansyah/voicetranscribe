@@ -1,454 +1,224 @@
 """
-VoiceTranscribe — Streamlit UI
-Self-hosted STT using whisper.cpp + pywhispercpp
+VoiceTranscribe — UI Streamlit (tipis).
+Semua pekerjaan berat ada di jobs.py (worker thread), state permanen di SQLite.
+UI hanya membaca DB + jobs.info(); st.session_state hanya untuk pilihan tampilan.
 """
+import hmac
 import os
-import sys
-import threading
 import time
 import uuid
+
 import streamlit as st
 
-sys.path.insert(0, os.path.dirname(__file__))
+import config
+import db
+import jobs
+from audio_utils import SUPPORTED_INPUT, get_audio_duration
 
-from db import init_db, insert_uploaded, set_processing, finish_transcript, save_partial, search_transcripts, get_transcript, update_name, delete_transcript
-from audio_utils import needs_conversion, convert_to_wav, get_audio_duration, SUPPORTED_INPUT
-from transcriber import transcribe
-from job_tracker import create_job, update_progress, update_partial, complete_job, fail_job, get_job, clear_job, is_running
-
-# ── Page ────────────────────────────────────────────────────────────────────
 st.set_page_config(page_title="VoiceTranscribe", page_icon="🎤", layout="wide")
-init_db()
-
-UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
-# ── Session state ──────────────────────────────────────────────────────────
-for key, default in [
-    ("transcribing", False),
-    ("result_text", ""), ("result_id", None),
-    ("edit_id", None), ("show_result", False),
-    ("view", "upload"),  # "upload" | "result"
-]:
-    if key not in st.session_state:
-        st.session_state[key] = default
 
 
-# ── Recover from reload ────────────────────────────────────────────────────
-job = get_job()
-if job:
-    if job["status"] == "done" and job["result_id"]:
-        rec = get_transcript(job["result_id"])
-        if rec:
-            st.session_state.result_text = rec["text"]
-            st.session_state.result_id = rec["id"]
-            st.session_state.show_result = True
-            st.session_state.transcribing = False
-            st.session_state.view = "result"
-            clear_job()
-    elif job["status"] == "error":
-        st.session_state.transcribing = False
-    elif job["status"] == "running":
-        st.session_state.transcribing = True
+@st.cache_resource
+def _boot():
+    """Sekali per proses: siapkan DB & pulihkan job yang terputus (restart/crash)."""
+    db.init_db()
+    db.reset_interrupted()
+    return True
 
 
-# ── Transcribe runner ──────────────────────────────────────────────────────
-def run_transcription(audio_path, original_name, original_filename, duration_s, tid):
-    st.session_state.transcribing = True
-    st.session_state.result_text = ""
-    st.session_state.result_id = tid
-    st.session_state.show_result = False
+_boot()
 
-    # Generate unique token for this run
-    run_token = uuid.uuid4().hex[:8]
+# ── Gate password (opsional, via VT_PASSWORD) ───────────────────────────────
+if config.APP_PASSWORD and not st.session_state.get("auth_ok"):
+    st.title("🎤 VoiceTranscribe")
+    pw = st.text_input("Password", type="password")
+    if st.button("Masuk", type="primary"):
+        if hmac.compare_digest(pw.encode(), config.APP_PASSWORD.encode()):
+            st.session_state.auth_ok = True
+            st.rerun()
+        else:
+            st.error("Password salah")
+    st.stop()
 
-    # Reset last_chunk to 0 for fresh start
-    import sqlite3
-    conn = sqlite3.connect('/opt/voicetranscribe/data/transcripts.db')
-    conn.execute("UPDATE transcripts SET last_chunk=0, run_token=? WHERE id=?", (run_token, tid))
-    conn.commit()
-    conn.close()
+ss = st.session_state
+ss.setdefault("selected", None)       # id transkrip yang sedang dilihat
+ss.setdefault("upload_map", {})       # file_id uploader -> id transkrip (cegah insert dobel tiap rerun)
+ss.setdefault("rename_id", None)
+ss.setdefault("uploader_key", 0)
 
-    # Mark as processing
-    set_processing(tid, run_token)
 
-    job_id = create_job(original_name, duration_s)
+def fmt_dur(s):
+    s = int(s or 0)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}m {s % 60:02d}s"
 
-    # Find original file path (before conversion)
-    base = os.path.splitext(audio_path)[0]  # strip extension
-    original_ext = audio_path  # default: use as-is
-    # If path ends with _converted.wav, find the original
-    if '_converted' in base:
-        orig_base = base.replace('_converted', '')
-        for ext in SUPPORTED_INPUT:
-            candidate = f"{orig_base}{ext}"
-            if os.path.exists(candidate):
-                original_ext = candidate
-                break
 
-    def _progress(pos, total):
-        if total > 0:
-            pct = min(pos / total, 0.99)
-            msg = f"Transkripsi… {pos:.0f}s / {total:.0f}s"
-            update_progress(job_id, pct, msg)
-
-    def _task(jid, pid, token):
+def remove_files(path):
+    if not path:
+        return
+    base = os.path.splitext(path)[0]
+    for p in (path, base + ".16k.wav"):
         try:
-            total_min = int(duration_s // 60)
-
-            # Step 1: Convert audio if needed
-            if needs_conversion(original_ext if original_ext else audio_path):
-                update_progress(jid, 0.0, f"Mengonversi audio {total_min} menit ke WAV…")
-                try:
-                    real_wav = convert_to_wav(original_ext, output_dir=os.path.dirname(audio_path))
-                    update_progress(jid, 0.0, f"Konversi selesai. Transkripsi {total_min} menit dalam {total_min*2} chunk...")
-                except Exception as e:
-                    real_wav = audio_path
-                    update_progress(jid, 0.0, f"Transkripsi {total_min} menit dalam {total_min*2} chunk...")
-            else:
-                real_wav = audio_path
-
-            # Update file_path to real WAV
-            conn = sqlite3.connect('/opt/voicetranscribe/data/transcripts.db')
-            conn.execute("UPDATE transcripts SET file_path=? WHERE id=?", (real_wav, pid))
-            conn.commit()
-            conn.close()
-
-            # Heartbeat
-            last_heartbeat = [time.time()]
-            def _heartbeat():
-                last_heartbeat[0] = time.time()
-                job = get_job()
-                current_pct = job["progress"] if job else 0.0
-                update_progress(jid, current_pct, f"Chunk {int(current_pct*total_min*2)}/{total_min*2} — memproses {total_min} menit...")
-
-            update_progress(jid, 0.0, f"Memproses {total_min} menit dalam {total_min*2} chunk...")
-
-            def _chunk_done(text, chunk_idx):
-                update_partial(jid, text)
-                save_partial(pid, text, chunk_idx + 1, token)
-
-            # Resume check
-            rec = get_transcript(pid)
-            skip = rec.get("last_chunk", 0) if rec else 0
-            if skip > 0:
-                update_progress(jid, 0.0, f"Melanjutkan dari chunk {skip}/{total_min*2}...")
-
-            text = transcribe(real_wav, progress_callback=_progress, heartbeat_callback=_heartbeat, chunk_callback=_chunk_done, skip_chunks=skip)
-            finish_transcript(pid, text, token)
-            complete_job(jid, pid)
-        except Exception as e:
-            fail_job(jid, e)
-        finally:
-            st.session_state.transcribing = False
-
-    threading.Thread(target=_task, args=(job_id, tid, run_token), daemon=True).start()
+            os.remove(p)
+        except OSError:
+            pass
 
 
-# ── Sidebar ─────────────────────────────────────────────────────────────────
+ICON = {"uploaded": "📤", "queued": "🕒", "processing": "⏳", "done": "✅"}
+
+# ── Sidebar: history ────────────────────────────────────────────────────────
 with st.sidebar:
     st.title("📜 History")
-    search_q = st.text_input("🔍 Cari", placeholder="Cari transkrip…", label_visibility="collapsed")
-
-    col1, col2 = st.columns([3, 1])
-    with col1:
-        refresh = st.button("🔄 Muat ulang", use_container_width=True)
-    with col2:
-        if st.button("✚ Baru", use_container_width=True, type="primary"):
-            clear_job()
-            for k in ["result_text", "result_id", "show_result", "edit_id"]:
-                st.session_state[k] = "" if k == "result_text" else None if "id" in k else False
-            st.session_state.view = "upload"
+    q = st.text_input("Cari", placeholder="Cari transkrip…", label_visibility="collapsed")
+    if st.button("✚ Baru", use_container_width=True, type="primary"):
+        ss.selected = None
+        ss.uploader_key += 1
+        st.rerun()
+    for rec in db.search_transcripts(query=q, limit=100):
+        c1, c2 = st.columns([5, 1])
+        label = f"{ICON.get(rec['status'], '')} {rec['name'][:30]}{'…' if len(rec['name']) > 30 else ''}"
+        if c1.button(label, key=f"h{rec['id']}", use_container_width=True):
+            ss.selected = rec["id"]
             st.rerun()
-
-    records = search_transcripts(query=search_q, limit=100)
-    for rec in records:
-        c1, c2 = st.columns([4, 1])
-        with c1:
-            prefix = "⏳ " if rec["status"] == "processing" else ("📤 " if rec["status"] == "uploaded" else "")
-            label = prefix + rec["name"][:32] + ("…" if len(rec["name"]) > 32 else "")
-            if st.button(label, key=f"hist_{rec['id']}", use_container_width=True):
-                if rec["status"] == "uploaded":
-                    # Start transcription using saved file
-                    fp = rec.get("file_path")
-                    if fp and os.path.exists(fp):
-                        st.session_state.view = "upload"
-                        st.session_state.show_result = False
-                        run_transcription(
-                            audio_path=fp,
-                            original_name=rec["name"],
-                            original_filename=rec["filename"],
-                            duration_s=rec["duration_s"],
-                            tid=rec["id"],
-                        )
-                        st.rerun()
-                    else:
-                        st.error("File audio tidak ditemukan!")
-                elif rec["status"] == "processing":
-                    st.session_state.view = "upload"
-                    st.rerun()
-                else:
-                    st.session_state.result_text = rec["text"]
-                    st.session_state.result_id = rec["id"]
-                    st.session_state.show_result = True
-                    st.session_state.view = "result"
-                    st.rerun()
-        with c2:
-            if st.button("🗑️", key=f"del_{rec['id']}"):
-                delete_transcript(rec["id"])
+        if c2.button("🗑️", key=f"d{rec['id']}", help="Hapus"):
+            jobs.cancel(rec["id"])
+            if rec["status"] in ("queued", "processing"):
+                st.warning("Job dihentikan; klik hapus sekali lagi setelah berhenti.")
+            else:
+                remove_files(rec.get("file_path"))
+                db.delete_transcript(rec["id"])
+                if ss.selected == rec["id"]:
+                    ss.selected = None
                 st.rerun()
 
-
-# ── Main ────────────────────────────────────────────────────────────────────
 st.title("🎤 VoiceTranscribe")
-st.caption("Self-hosted speech-to-text · whisper.cpp large-v3-turbo")
+st.caption(f"Self-hosted speech-to-text · whisper.cpp {config.MODEL_NAME} ({config.MODEL_QUANT})")
 
-# ── Navigation ──────────────────────────────────────────────────────────────
-nav = st.columns(2)
-with nav[0]:
-    active = st.session_state.view == "upload"
-    if st.button("📤 Upload & Transkripsi", use_container_width=True,
-                 type="primary" if active else "secondary", disabled=active):
-        st.session_state.view = "upload"
-        st.rerun()
-with nav[1]:
-    active = st.session_state.view == "result"
-    label = "📝 Hasil" + (" ✅" if st.session_state.show_result else "")
-    if st.button(label, use_container_width=True,
-                 type="primary" if active else "secondary", disabled=active):
-        st.session_state.view = "result"
-        st.rerun()
 
-st.divider()
+# ── Panel progres: refresh otomatis HANYA bagian ini, tiap 3 detik ──────────
+@st.fragment(run_every=3)
+def job_panel(tid):
+    rec = db.get_transcript(tid)
+    if rec is None:
+        st.info("Transkrip tidak ditemukan.")
+        return
+    status = rec["status"]
+    live = jobs.info(tid)
 
-# ═══════════════════════════════════════════════════════════════════════════
-# VIEW: UPLOAD
-# ═══════════════════════════════════════════════════════════════════════════
-if st.session_state.view == "upload":
-
-    # Check if there's a pending uploaded file to show
-    recent_uploaded = None
-    for rec in search_transcripts(query="", limit=5):
-        if rec["status"] == "uploaded" and rec.get("file_path") and os.path.exists(rec["file_path"]):
-            recent_uploaded = rec
-            break
-
-    uploaded = st.file_uploader(
-        "Pilih file audio",
-        type=[e.replace(".", "") for e in SUPPORTED_INPUT],
-        help=f"Format: {', '.join(sorted(SUPPORTED_INPUT))}",
-    )
-
-    # ── If user picks a new file ──
-    if uploaded:
-        uploaded_size = len(uploaded.getvalue())
-        st.success(f"✅ **{uploaded.name}** terupload ({(uploaded_size/1024/1024):.1f} MB)")
-
-        ext = os.path.splitext(uploaded.name)[1].lower()
-        original_name = os.path.splitext(uploaded.name)[0][:100]
-        ts = int(time.time())
-        temp_path = os.path.join(UPLOAD_DIR, f"upload_{ts}{ext}")
-
-        # Save file first (fast)
-        with st.spinner("Menyimpan file…"):
-            with open(temp_path, "wb") as f:
-                f.write(uploaded.getbuffer())
-
-        # Duration from original file
-        duration = get_audio_duration(temp_path)
-        
-        # Save to DB immediately so it appears in history
-        uploaded_id = insert_uploaded(
-            name=original_name,
-            filename=uploaded.name,
-            file_path=temp_path.replace(ext, "_converted.wav"),  # placeholder path
-            duration_s=duration,
-        )
-        st.session_state.result_id = uploaded_id
-
-        st.success(f"✅ **{uploaded.name}** terupload ({(uploaded_size/1024/1024):.1f} MB)")
-        st.markdown(f"**⏱️ Durasi:** {int(duration//60)}m {int(duration%60)}s ({duration:.0f}s)")
-        st.audio(temp_path)
-
-        if duration > 120:
-            est = int(duration * 1.5)
-            st.warning(
-                f"⏳ Audio **{duration:.0f}s** — estimasi transkripsi "
-                f"**~{est//60}-{int(est*1.3)//60} menit** (CPU-only)."
-            )
-
-        disabled = st.session_state.transcribing or is_running()
-        if st.button(
-            "🚀 Mulai Transkripsi" if not disabled else "⏳ Sedang transkripsi…",
-            type="primary", use_container_width=True, disabled=disabled,
-        ):
-            run_transcription(temp_path, original_name, uploaded.name, duration, uploaded_id)
-            st.rerun()
-
-    # ── Or show existing pending file ──
-    # Only show if user is NOT currently viewing a result from history
-    elif recent_uploaded and not uploaded and not st.session_state.show_result:
-        rec = recent_uploaded
-        fp = rec["file_path"]
-        dur = rec["duration_s"]
-        fname = os.path.basename(fp)
-        fsize = os.path.getsize(fp)
-        
-        st.info(f"📁 File lama: **{rec['name']}** — sudah pernah diupload, tinggal transkripsi")
-        
-        # Show resume info if partial progress exists
-        if rec.get("last_chunk", 0) and rec["last_chunk"] > 0:
-            total_chunks = int(dur / 30) + 1
-            st.info(f"▶️ **{rec['last_chunk']}/{total_chunks}** chunk selesai — tinggal klik untuk lanjut")
-
-        st.markdown(f"**⏱️ Durasi:** {int(dur//60)}m {int(dur%60)}s ({dur:.0f}s)")
-        st.audio(fp)
-        
-        disabled = st.session_state.transcribing or is_running()
-        if st.button(
-            "🚀 Mulai Transkripsi" if not disabled else "⏳ Sedang transkripsi…",
-            type="primary", use_container_width=True, disabled=disabled,
-        ):
-            run_transcription(fp, rec["name"], fname, dur, rec["id"])
-            st.rerun()
-
-    # ── Live progress ──
-    active = get_job()
-    if active and active["status"] == "running":
-        st.divider()
-
-        # Calculate percentage and ETA
-        pct = active["progress"] * 100
-        elapsed = time.time() - active["started_at"]
-        if active["progress"] > 0.01:
-            eta_sec = (elapsed / active["progress"]) * (1 - active["progress"])
-            eta_min = int(eta_sec // 60)
-            eta_s = int(eta_sec % 60)
-            eta_str = f" · ⏳ Estimasi sisa: **~{eta_min}m{eta_s}s**"
+    if status in ("queued", "processing") and live:
+        if live["state"] == "queued":
+            st.info(f"🕒 Dalam antrean (urutan {live['position']}). Akan jalan otomatis setelah job sebelumnya selesai.")
         else:
-            eta_str = ""
-
-        st.progress(active["progress"])
-        st.caption(f"**{pct:.0f}%** · {active['message']}{eta_str}")
-
-        # Stop button
-        if st.button("⏹ Stop Transkripsi", use_container_width=True, type="secondary"):
-            # Keep partial text in DB, reset job tracker
-            pid = st.session_state.result_id
-            if pid:
-                import sqlite3
-                conn = sqlite3.connect('/opt/voicetranscribe/data/transcripts.db')
-                conn.execute("UPDATE transcripts SET status='uploaded' WHERE id=?", (pid,))
-                conn.commit()
-                conn.close()
-            clear_job()
-            st.session_state.transcribing = False
+            elapsed = time.time() - live["started_at"]
+            eta = ""
+            if live["progress"] > 0.02:
+                rem = elapsed / live["progress"] * (1 - live["progress"])
+                eta = f" · sisa ±{int(rem // 60)}m{int(rem % 60):02d}s"
+            st.progress(live["progress"])
+            st.caption(f"**{live['progress'] * 100:.0f}%** · {live['message']}{eta}")
+        if st.button("⏹ Stop", key=f"stop{tid}"):
+            jobs.cancel(tid)
             st.rerun()
-
-        # Auto-refresh every 3s while running
-        time.sleep(3)
-        st.rerun()
-    elif active and active["status"] == "error":
-        st.divider()
-        st.error(active["message"])
-        if st.button("Tutup", use_container_width=True):
-            clear_job()
-            st.rerun()
-
-# ═══════════════════════════════════════════════════════════════════════════
-# VIEW: RESULT
-# ═══════════════════════════════════════════════════════════════════════════
-elif st.session_state.view == "result":
-
-    if st.session_state.show_result and st.session_state.result_text:
-        tid = st.session_state.result_id
-
-        toolbar = st.columns(3)
-        with toolbar[0]:
-            if tid:
-                st.download_button(
-                    "⬇️ Download .txt", data=st.session_state.result_text,
-                    file_name=f"transcript_{tid}.txt", mime="text/plain",
-                    use_container_width=True,
-                )
-        with toolbar[1]:
-            if tid:
-                if st.button("✏️ Ganti nama", use_container_width=True):
-                    st.session_state.edit_id = tid
-                    st.rerun()
-        with toolbar[2]:
-            if tid:
-                if st.button("🗑️ Hapus", use_container_width=True, type="secondary"):
-                    st.session_state.result_text = ""
-                    st.session_state.result_id = None
-                    st.session_state.show_result = False
-                    st.session_state.edit_id = None
-                    st.session_state.view = "upload"
-                    clear_job()
-                    st.rerun()
-
-        # Inline rename
-        if st.session_state.edit_id and st.session_state.edit_id == tid:
-            rec = get_transcript(tid)
-            if rec:
-                new_name = st.text_input("Nama baru", value=rec["name"], key="rename_input")
-                if st.button("Simpan", key="rename_save"):
-                    update_name(tid, new_name)
-                    st.session_state.edit_id = None
-                    st.rerun()
-
-        # Transcript text
-        st.markdown("**Hasil Transkripsi**")
-        st.text_area(
-            "teks", value=st.session_state.result_text,
-            height=350, label_visibility="collapsed",
-        )
-        st.caption("💡 Seleksi teks & tekan Ctrl+C / Cmd+C untuk menyalin")
-
-        if tid:
-            rec = get_transcript(tid)
-            if rec:
-                st.caption(
-                    f"**Model:** {rec['model']} · "
-                    f"**File:** {rec['filename']} · "
-                    f"**Dibuat:** {rec['created_at']}"
-                )
-
-    elif get_job() and get_job()["status"] == "done":
-        # Recover: job completed but session state not yet updated
-        rec = get_transcript(get_job()["result_id"])
-        if rec:
-            st.session_state.result_text = rec["text"]
-            st.session_state.result_id = rec["id"]
-            st.session_state.show_result = True
-            clear_job()
-            st.rerun()
-    
-    # ── Partial preview while processing ──
-    elif get_job() and get_job()["status"] == "running":
-        job = get_job()
-        partial = job.get("partial_text", "")
-        # If no partial text yet but skip_chunks > 0, show from DB
-        if not partial and st.session_state.result_id:
-            rec = get_transcript(st.session_state.result_id)
-            if rec and rec.get("text"):
-                partial = rec["text"]
-        if partial:
-            st.markdown(f"**⏳ Preview {job['message']}**")
-            st.text_area(
-                "preview", value=partial,
-                height=250, label_visibility="collapsed",
-            )
-            st.caption(f"💡 Masih transkripsi… {len(partial)} karakter dari estimasi ~{int(job['duration_s']*10)} karakter")
-            # Auto-refresh while processing
-            time.sleep(5)
-            st.rerun()
-        else:
-            st.info(f"⏳ Belum ada hasil — {job['message']}")
-    
+        if rec["text"]:
+            st.markdown("**Preview (terus bertambah)**")
+            st.text_area("preview", rec["text"], height=250, label_visibility="collapsed", key=f"pv{tid}_{rec['last_chunk']}")
     else:
-        st.info("Belum ada hasil. Upload audio dan klik transkripsi dulu.")
+        # Job selesai / berhenti / gagal: render ulang penuh (fragment tidak dirender lagi -> polling berhenti)
+        st.rerun()
 
-# ── Footer ──────────────────────────────────────────────────────────────────
+
+def show_new():
+    key = f"uploader_{ss.uploader_key}"
+    f = st.file_uploader("Pilih file audio / video", key=key,
+                         type=sorted(e.lstrip(".") for e in SUPPORTED_INPUT))
+    if not f:
+        return
+    if f.file_id not in ss.upload_map:
+        ext = os.path.splitext(f.name)[1].lower()
+        path = os.path.join(config.UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
+        with st.spinner("Menyimpan file…"):
+            with open(path, "wb") as out:
+                out.write(f.getbuffer())
+        dur = get_audio_duration(path)
+        if dur <= 0:
+            os.remove(path)
+            st.error("File tidak bisa dibaca sebagai audio.")
+            return
+        tid = db.insert_uploaded(os.path.splitext(f.name)[0][:100], f.name, path, dur)
+        ss.upload_map[f.file_id] = tid
+    ss.selected = ss.upload_map[f.file_id]
+    ss.uploader_key += 1          # kosongkan uploader; file sudah aman di DB
+    st.rerun()
+
+
+def show_record(tid):
+    rec = db.get_transcript(tid)
+    if rec is None:
+        ss.selected = None
+        st.info("Transkrip sudah dihapus.")
+        return
+    st.subheader(rec["name"])
+    st.caption(f"**File:** {rec['filename']} · **Durasi:** {fmt_dur(rec['duration_s'])} · "
+               f"**Dibuat:** {rec['created_at']}" + (f" · **Model:** {rec['model']}" if rec["model"] else ""))
+
+    status = rec["status"]
+    if status in ("queued", "processing") and tid not in jobs.active_ids():
+        db.set_status(tid, "uploaded")      # worker tidak ada (crash) -> bisa dilanjutkan
+        st.rerun()
+    if rec.get("error"):
+        st.error(f"Gagal sebelumnya: {rec['error']}")
+
+    if status == "uploaded":
+        if rec.get("file_path") and os.path.exists(rec["file_path"]):
+            st.audio(rec["file_path"])
+            resume = int(rec["last_chunk"] or 0)
+            if rec["duration_s"] and rec["duration_s"] > 120:
+                est = int(rec["duration_s"] * 1.0)
+                st.warning(f"⏳ Audio {fmt_dur(rec['duration_s'])} — estimasi ±{est // 60}–{int(est * 1.5) // 60} menit (CPU).")
+            c1, c2 = st.columns(2)
+            if c1.button("▶️ Lanjutkan transkripsi" if resume else "🚀 Mulai Transkripsi", type="primary",
+                         use_container_width=True):
+                jobs.enqueue(tid)
+                st.rerun()
+            if resume and c2.button("🔁 Ulangi dari awal", use_container_width=True):
+                jobs.enqueue(tid, restart=True)
+                st.rerun()
+            if resume:
+                st.info(f"Progres tersimpan: {resume} chunk selesai.")
+        else:
+            st.error("File audio tidak ditemukan di server.")
+        if rec["text"]:
+            st.markdown("**Teks parsial**")
+            st.text_area("parsial", rec["text"], height=250, label_visibility="collapsed")
+
+    if status in ("queued", "processing"):
+        job_panel(tid)
+
+    if status == "done":
+        t1, t2, t3 = st.columns(3)
+        t1.download_button("⬇️ Download .txt", rec["text"], file_name=f"{rec['name']}.txt",
+                           mime="text/plain", use_container_width=True)
+        if t2.button("✏️ Ganti nama", use_container_width=True):
+            ss.rename_id = tid
+            st.rerun()
+        if t3.button("🔁 Transkripsi ulang", use_container_width=True):
+            jobs.enqueue(tid, restart=True)
+            st.rerun()
+        if ss.rename_id == tid:
+            new = st.text_input("Nama baru", value=rec["name"])
+            if st.button("Simpan"):
+                db.update_name(tid, new.strip() or rec["name"])
+                ss.rename_id = None
+                st.rerun()
+        st.markdown("**Hasil Transkripsi**")
+        st.text_area("hasil", rec["text"], height=350, label_visibility="collapsed")
+        with st.expander("📋 Salin cepat (tombol copy di pojok kanan atas)"):
+            st.code(rec["text"], language=None, wrap_lines=True)
+
+
+if ss.selected is None:
+    show_new()
+else:
+    show_record(ss.selected)
+
 st.divider()
-st.caption("VoiceTranscribe · whisper.cpp large-v3-turbo · SQLite")
+st.caption("VoiceTranscribe · whisper.cpp · SQLite")

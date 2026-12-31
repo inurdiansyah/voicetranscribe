@@ -1,18 +1,28 @@
 """
-SQLite CRUD for VoiceTranscribe history.
+SQLite CRUD untuk VoiceTranscribe. Satu-satunya modul yang menyentuh DB.
+
+Status: uploaded -> queued -> processing -> done
+        (stop/gagal/restart kembali ke 'uploaded' dengan teks parsial tersimpan)
 """
 import sqlite3
-import os
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "data", "transcripts.db")
+import config
+
+# Kolom yang wajib ada; dipakai untuk migrasi DB lama (ALTER TABLE ADD COLUMN)
+_COLUMNS = {
+    "file_path": "TEXT",
+    "status": "TEXT NOT NULL DEFAULT 'done'",
+    "run_token": "TEXT",
+    "last_chunk": "INTEGER NOT NULL DEFAULT 0",
+    "error": "TEXT",
+}
 
 
 def get_conn():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(config.DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -28,102 +38,106 @@ def init_db():
             model       TEXT,
             text        TEXT NOT NULL DEFAULT '',
             status      TEXT NOT NULL DEFAULT 'done',
+            run_token   TEXT,
+            last_chunk  INTEGER NOT NULL DEFAULT 0,
+            error       TEXT,
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         )
     """)
-    # Migrate old DBs
-    for col, coltype in [("status", "TEXT NOT NULL DEFAULT 'done'"),
-                         ("file_path", "TEXT")]:
-        try:
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(transcripts)")}
+    for col, coltype in _COLUMNS.items():
+        if col not in existing:
             conn.execute(f"ALTER TABLE transcripts ADD COLUMN {col} {coltype}")
-        except sqlite3.OperationalError:
-            pass
     conn.commit()
     conn.close()
+
+
+def _exec(sql, params=()):
+    conn = get_conn()
+    try:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur
+    finally:
+        conn.close()
 
 
 def insert_uploaded(name, filename, file_path, duration_s):
-    """Save immediately when file is uploaded (before transcribe starts). Returns id."""
+    """Simpan segera setelah upload (sebelum transkripsi). Return id."""
     conn = get_conn()
-    conn.execute(
-        "INSERT INTO transcripts (name, filename, file_path, duration_s, text, status) VALUES (?, ?, ?, ?, '', 'uploaded')",
-        (name, filename, file_path, duration_s),
-    )
-    conn.commit()
-    row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    conn.close()
-    return row_id
-
-
-def set_processing(tid, token):
-    """Change status from 'uploaded' to 'processing' when transcribe starts."""
-    conn = get_conn()
-    conn.execute(
-        "UPDATE transcripts SET status = 'processing', run_token = ? WHERE id = ?",
-        (token, tid),
-    )
-    conn.commit()
-    conn.close()
-
-
-def finish_transcript(tid, text, token):
-    """Update with completed transcription text. Only if token matches."""
-    conn = get_conn()
-    r = conn.execute("SELECT run_token FROM transcripts WHERE id=?", (tid,)).fetchone()
-    if r and r["run_token"] == token:
-        conn.execute(
-            "UPDATE transcripts SET text = ?, status = 'done' WHERE id = ?",
-            (text, tid),
+    try:
+        cur = conn.execute(
+            "INSERT INTO transcripts (name, filename, file_path, duration_s, text, status) "
+            "VALUES (?, ?, ?, ?, '', 'uploaded')",
+            (name, filename, file_path, duration_s),
         )
         conn.commit()
-    conn.close()
+        return cur.lastrowid
+    finally:
+        conn.close()
 
 
-def save_partial(tid, text, chunk_idx, token):
-    """Save partial transcription progress. Only if token matches."""
-    conn = get_conn()
-    r = conn.execute("SELECT run_token FROM transcripts WHERE id=?", (tid,)).fetchone()
-    if r and r["run_token"] == token:
-        conn.execute(
-            "UPDATE transcripts SET text = ?, last_chunk = ? WHERE id = ?",
-            (text, chunk_idx, tid),
-        )
-        conn.commit()
-    conn.close()
+def set_status(tid, status, error=None):
+    _exec("UPDATE transcripts SET status=?, error=? WHERE id=?", (status, error, tid))
+
+
+def start_run(tid, token, restart=False):
+    """Tandai processing. restart=True membuang progres lama; default melanjutkan."""
+    if restart:
+        _exec("UPDATE transcripts SET status='processing', run_token=?, last_chunk=0, text='', error=NULL WHERE id=?",
+              (token, tid))
+    else:
+        _exec("UPDATE transcripts SET status='processing', run_token=?, error=NULL WHERE id=?", (token, tid))
+
+
+def save_partial(tid, text, last_chunk, token):
+    """Simpan progres. Hanya jika token masih cocok (run lain tidak menimpa)."""
+    _exec("UPDATE transcripts SET text=?, last_chunk=? WHERE id=? AND run_token=?",
+          (text, last_chunk, tid, token))
+
+
+def finish_transcript(tid, text, token, model):
+    _exec("UPDATE transcripts SET text=?, model=?, status='done', error=NULL WHERE id=? AND run_token=?",
+          (text, model, tid, token))
+
+
+def reset_interrupted():
+    """Job yang tercatat queued/processing tapi tidak punya worker hidup -> 'uploaded' (bisa dilanjutkan)."""
+    _exec("UPDATE transcripts SET status='uploaded' WHERE status IN ('queued','processing')")
 
 
 def search_transcripts(query="", limit=100, offset=0):
     conn = get_conn()
-    if query:
-        rows = conn.execute(
-            "SELECT * FROM transcripts WHERE name LIKE ? OR text LIKE ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            (f"%{query}%", f"%{query}%", limit, offset),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT * FROM transcripts ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            (limit, offset),
-        ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        if query:
+            like = f"%{query}%"
+            rows = conn.execute(
+                "SELECT * FROM transcripts WHERE name LIKE ? OR text LIKE ? "
+                "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (like, like, limit, offset),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM transcripts ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def get_transcript(tid):
     conn = get_conn()
-    row = conn.execute("SELECT * FROM transcripts WHERE id = ?", (tid,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+    try:
+        row = conn.execute("SELECT * FROM transcripts WHERE id=?", (tid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def update_name(tid, name):
-    conn = get_conn()
-    conn.execute("UPDATE transcripts SET name = ? WHERE id = ?", (name, tid))
-    conn.commit()
-    conn.close()
+    _exec("UPDATE transcripts SET name=? WHERE id=?", (name, tid))
 
 
 def delete_transcript(tid):
-    conn = get_conn()
-    conn.execute("DELETE FROM transcripts WHERE id = ?", (tid,))
-    conn.commit()
-    conn.close()
+    _exec("DELETE FROM transcripts WHERE id=?", (tid,))
