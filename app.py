@@ -63,6 +63,8 @@ def login_page(problem=None, email=None):
                          "Pilih akun kantor Anda.")
             elif problem == "not_invited":
                 st.warning(f"**Akun belum terdaftar.** {email} belum diundang. Minta admin menambahkan Anda.")
+            elif problem == "disabled":
+                st.warning(f"**Akun dinonaktifkan.** {email} tidak punya akses saat ini. Hubungi admin.")
             elif problem == "unverified":
                 st.error("**Email Google belum terverifikasi.** Verifikasi email Anda di Google lalu coba lagi.")
             if problem:
@@ -309,7 +311,7 @@ b.onclick=async()=>{{
 
 def show_users():
     st.markdown('<div class="vt-hero"><h1>Pengguna</h1></div>', unsafe_allow_html=True)
-    st.caption(f"Hanya akun @{config.ALLOWED_DOMAIN} yang bisa masuk, dan harus terdaftar di sini.")
+    st.caption(f"Akun @{config.ALLOWED_DOMAIN} otomatis menjadi Member saat login pertama. Di sini admin bisa menaikkan role atau menonaktifkan akses." if config.AUTO_MEMBER else f"Hanya akun @{config.ALLOWED_DOMAIN} yang terdaftar di sini yang bisa masuk.")
     with st.form("add_user", clear_on_submit=True):
         c1, c2, c3 = st.columns([3, 1, 1])
         email = c1.text_input("Email", placeholder=f"nama@{config.ALLOWED_DOMAIN}", label_visibility="collapsed")

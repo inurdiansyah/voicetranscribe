@@ -32,8 +32,18 @@ class T(unittest.TestCase):
         self.assertEqual(ev("budi@gmail.com", True)[0], "domain")
         self.assertEqual(ev("x@zero-one-group.com.evil.com", True)[0], "domain")
         self.assertEqual(ev("a@evil.com@zero-one-group.com", True)[0], "domain")
-        self.assertEqual(ev("rina@zero-one-group.com", True)[0], "not_invited")
-        self.assertEqual(ev("off@zero-one-group.com", True)[0], "not_invited")
+        st, u = ev("rina@zero-one-group.com", True)       # belum terdaftar -> otomatis member
+        self.assertEqual((st, u["role"]), ("ok", "member"))
+        self.assertEqual(db.get_user("rina@zero-one-group.com")["role"], "member")
+        self.assertEqual(ev("off@zero-one-group.com", True)[0], "disabled")
+        self.assertEqual(ev("boss@zero-one-group.com", True)[1]["role"], "admin")   # admin tidak diturunkan
+        config.AUTO_MEMBER = False
+        try:
+            self.assertEqual(ev("baru@zero-one-group.com", True)[0], "not_invited")
+        finally:
+            config.AUTO_MEMBER = True
+        self.assertIsNone(db.get_user("baru@zero-one-group.com"))
+        self.assertIsNone(db.get_user("budi@gmail.com"))        # domain lain tidak pernah dibuat
 
     def test_history_scope(self):
         a = db.insert_uploaded("a", "a.mp3", "/x", 1, owner_email="andi@zero-one-group.com")
@@ -43,7 +53,7 @@ class T(unittest.TestCase):
         self.assertTrue({a, b} <= {r["id"] for r in db.search_transcripts()})
 
     def test_last_admin_count(self):
-        self.assertEqual(db.count_active_admins(), 1)
+        self.assertEqual(db.count_active_admins(), 1)   # auto-member tidak pernah membuat admin
 
     def test_google_configured(self):
         self.assertFalse(auth.google_configured({}))

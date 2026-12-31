@@ -11,7 +11,7 @@
 - Transkripsi di **Replicate** (default `victor-upmeet/whisperx`, large-v3): cepat, timestamp per segmen, pemisah pembicara opsional.
 - Antrean + beberapa job paralel; tombol Batalkan benar-benar membatalkan prediction di Replicate (berhenti ditagih).
 - History + cari + ganti nama + download .txt + salin cepat.
-- Login **Google OAuth** dibatasi `@zero-one-group.com` (akun per orang, role admin/member, history per pengguna; admin kelola user di menu 👥 Pengguna). Tanpa Google = fallback password; **API key disimpan terenkripsi (AES-256-GCM) di DB**, diatur dari menu ⚙️ Pengaturan — tidak ada key di kode/.env/browser.
+- Login **Google OAuth** dibatasi `@zero-one-group.com` (akun per orang, role admin/member (akun kantor baru otomatis Member; admin dari `VT_ADMIN_EMAILS`), history per pengguna; admin kelola user di menu 👥 Pengguna). Tanpa Google = fallback password; **API key disimpan terenkripsi (AES-256-GCM) di DB**, diatur dari menu ⚙️ Pengaturan — tidak ada key di kode/.env/browser.
 - Biaya: dibayar per pemakaian di akun Replicate kamu (sekitar sen per rapat; cek halaman model).
 
 ## 🚀 Quick Start

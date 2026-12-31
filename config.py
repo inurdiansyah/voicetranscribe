@@ -19,6 +19,8 @@ WORKERS = int(os.environ.get("VT_WORKERS", "3"))         # job paralel (cloud, b
 
 # Login Google (st.login): kredensial ada di .streamlit/secrets.toml, BUKAN di kode.
 ALLOWED_DOMAIN = os.environ.get("VT_ALLOWED_DOMAIN", "zero-one-group.com").lower().lstrip("@")
+# Akun kantor yang belum terdaftar otomatis dibuat sebagai MEMBER saat login pertama (admin hanya dari VT_ADMIN_EMAILS / diubah admin).
+AUTO_MEMBER = os.environ.get("VT_AUTO_MEMBER", "1") != "0"
 ADMIN_EMAILS = [e.strip().lower() for e in os.environ.get("VT_ADMIN_EMAILS", "").split(",") if e.strip()]
 
 # Fallback saat Google belum dikonfigurasi. Kosong = tanpa login (HANYA aman jika di belakang Cloudflare Access / localhost).

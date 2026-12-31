@@ -24,13 +24,18 @@ def seed_admins():
 
 
 def evaluate(email, email_verified):
-    """Return (status, user). status: ok | unverified | domain | not_invited."""
+    """Return (status, user). status: ok | unverified | domain | not_invited | disabled."""
     email = (email or "").strip().lower()
     if not email or email_verified not in (True, "true"):
         return "unverified", None
     if not email.endswith("@" + config.ALLOWED_DOMAIN) or email.count("@") != 1:
         return "domain", None
     u = db.get_user(email)
-    if not u or u["status"] != "active":
-        return "not_invited", u
+    if u is None and config.AUTO_MEMBER:
+        db.add_user(email, role="member")        # login pertama: otomatis member
+        u = db.get_user(email)
+    if u is None:
+        return "not_invited", None
+    if u["status"] != "active":
+        return "disabled", u
     return "ok", u
