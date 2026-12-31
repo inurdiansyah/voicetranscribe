@@ -43,6 +43,14 @@ def language():
     return get("language") or config.LANGUAGE
 
 
+def live_segment():
+    try:
+        v = int(get("live_segment_s") or config.LIVE_SEGMENT_S)
+    except (TypeError, ValueError):
+        v = config.LIVE_SEGMENT_S
+    return max(8, min(60, v))
+
+
 def hf_token():
     try:
         return get("hf_token")

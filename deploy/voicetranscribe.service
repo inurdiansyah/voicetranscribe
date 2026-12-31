@@ -8,7 +8,7 @@ Type=simple
 User=%i
 WorkingDirectory=/opt/voicetranscribe
 EnvironmentFile=/opt/voicetranscribe/.env
-ExecStart=/opt/voicetranscribe/venv/bin/streamlit run app.py --server.port 8502 --server.address 127.0.0.1
+ExecStart=/opt/voicetranscribe/venv/bin/streamlit run server.py --server.port 8502 --server.address 127.0.0.1
 Restart=always
 RestartSec=5
 

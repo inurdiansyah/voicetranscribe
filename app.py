@@ -18,6 +18,7 @@ import auth
 import config
 import db
 import jobs
+import live
 import replicate_client
 import secrets_store
 import settings
@@ -146,6 +147,11 @@ with st.sidebar:
         ss.selected = None
         ss.uploader_key += 1
         st.rerun()
+    if st.button("🎙️  Rekam live", use_container_width=True):
+        ss.page = "live"
+        ss.live_t0 = time.time()
+        ss.live_token = None
+        st.rerun()
     st.markdown(f'<div class="vt-sb-title">Riwayat{"" if IS_ADMIN else " saya"}</div>', unsafe_allow_html=True)
     q = st.text_input("Cari", placeholder="Cari transkrip…", label_visibility="collapsed")
     for rec in db.search_transcripts(query=q, limit=100, owner_email=SCOPE):
@@ -240,6 +246,32 @@ def show_new():
     st.rerun()
 
 
+def show_live():
+    st.markdown('<div class="vt-hero"><h1>Rekam live</h1>'
+                '<p>Bicara langsung dari browser: teks muncul bertahap, lalu seluruh rekaman disimpan ke riwayat.</p></div>',
+                unsafe_allow_html=True)
+    if not settings.replicate_token():
+        st.warning("API key Replicate belum diisi — " + ("buka ⚙️ Pengaturan di sidebar." if IS_ADMIN else "minta admin mengisinya."))
+    # Token HARUS stabil antar-rerun: kalau src iframe berubah, iframe dimuat ulang dan rekaman terputus.
+    if not ss.get("live_token") or time.time() - ss.get("live_token_ts", 0) > 6 * 3600:
+        ss.live_token, ss.live_token_ts = live.make_token(ME["email"]), time.time()
+    st.iframe(f"/live-api/recorder?token={ss.live_token}&seg={settings.live_segment()}", height=760)
+    live_watch()
+
+
+@st.fragment(run_every=2)
+def live_watch():
+    """Setelah Stop & sesi selesai diproses server -> buka halaman hasil. Hanya bagian ini yang polling."""
+    row = db.live_latest_done(ME["email"], ss.get("live_t0", time.time()) - 1)
+    if not row:
+        return
+    if row["status"] == "done" and row["transcript_id"]:
+        ss.selected, ss.page, ss.live_token = row["transcript_id"], "main", None
+        st.rerun()
+    elif row["status"] == "failed":
+        st.warning(row["error"] or "Rekaman gagal disimpan.")
+
+
 def show_record(tid):
     rec = db.get_transcript(tid)
     if not can_access(rec):
@@ -273,6 +305,14 @@ def show_record(tid):
     if status in ("queued", "processing"):
         job_panel(tid)
 
+    if status != "done" and rec.get("text"):
+        st.markdown("##### Hasil live (sementara)")
+        st.caption("Dari transkripsi live. Hasil akhir (lebih akurat) akan menggantikannya setelah selesai."
+                   if status in ("queued", "processing") else
+                   "Dari transkripsi live. Transkripsi akhir belum selesai — hasil live ini tetap tersimpan.")
+        copy_button(rec["text"])
+        st.text_area("hasil live", rec["text"], height=300, label_visibility="collapsed")
+
     if status == "done":
         t1, t2, t3 = st.columns(3)
         t1.download_button("⬇️ Download .txt", rec["text"], file_name=f"{rec['name']}.txt",
@@ -289,6 +329,8 @@ def show_record(tid):
                 db.update_name(tid, new.strip() or rec["name"])
                 ss.rename_id = None
                 st.rerun()
+        if (rec.get("model") or "").startswith("live:"):
+            st.caption("Hasil dari transkripsi live (tanpa transkripsi akhir). Klik «Transkripsi ulang» untuk hasil yang lebih akurat.")
         st.markdown("##### Hasil transkripsi")
         copy_button(rec["text"])
         st.text_area("hasil", rec["text"], height=380, label_visibility="collapsed")
@@ -386,12 +428,16 @@ def show_settings():
     langs = {"id": "Indonesia", "en": "English", "auto": "Deteksi otomatis"}
     cur_lang = settings.language() if settings.language() in langs else "auto"
     lang = st.selectbox("Bahasa audio", list(langs), index=list(langs).index(cur_lang), format_func=langs.get)
+    seg = st.number_input("Rekaman live: panjang potongan (detik)", min_value=8, max_value=60, value=settings.live_segment(),
+                          help="Tiap potongan dikirim ke Replicate sebagai 1 prediksi. Akun Replicate dengan saldo < $5 dibatasi "
+                               "6 prediksi/menit: pakai 20 dtk atau lebih. Saldo ≥ $5 boleh 10 dtk (teks lebih cepat muncul).")
     hf_set = settings.has("hf_token")
     hf = st.text_input("Hugging Face token (opsional — aktifkan pemisahan pembicara)", type="password",
                        placeholder="terisi — kosongkan untuk tidak mengubah" if hf_set else "hf_…")
     if st.button("💾 Simpan pengaturan"):
         settings.put("replicate_model", model)
         settings.put("language", lang)
+        settings.put("live_segment_s", str(int(seg)))
         if hf.strip():
             settings.put("hf_token", hf)
         st.success("Tersimpan.")
@@ -402,7 +448,9 @@ def show_settings():
                "Tarif Replicate dibayar per pemakaian di akun kamu.")
 
 
-if ss.page == "settings" and IS_ADMIN:
+if ss.page == "live":
+    show_live()
+elif ss.page == "settings" and IS_ADMIN:
     show_settings()
 elif ss.page == "users" and IS_ADMIN and GOOGLE:
     show_users()

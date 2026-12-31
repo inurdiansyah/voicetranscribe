@@ -4,7 +4,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-STATE = {"preds": {}, "cancelled": [], "token": "r8_testtoken_1234", "files": 0, "slow": 0.0}
+STATE = {"preds": {}, "cancelled": [], "token": "r8_testtoken_1234", "files": 0, "slow": 0.0, "throttle": 0}
 
 
 class H(BaseHTTPRequestHandler):
@@ -46,6 +46,9 @@ class H(BaseHTTPRequestHandler):
             STATE["files"] += 1
             return self._send(201, {"urls": {"get": "http://fake/f.mp3"}})
         if self.path == "/v1/predictions":
+            if STATE["throttle"] > 0:                      # simulasi batas laju akun saldo < $5
+                STATE["throttle"] -= 1
+                return self._send(429, {"detail": "Request was throttled.", "status": 429, "retry_after": 1})
             j = json.loads(body); STATE["last_input"] = j
             pid = f"p{len(STATE['preds'])+1}"
             STATE["preds"][pid] = {"id": pid, "status": "starting", "t": time.time()}

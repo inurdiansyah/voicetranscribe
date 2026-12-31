@@ -18,6 +18,12 @@ class ReplicateError(Exception):
     pass
 
 
+class RateLimited(ReplicateError):
+    def __init__(self, msg, retry_after=10):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
 class Cancelled(Exception):
     pass
 
@@ -42,7 +48,11 @@ def _check(r, what):
     if r.status_code == 404:
         raise ReplicateError(f"{what}: tidak ditemukan ({detail}). Cek nama model di Pengaturan.")
     if r.status_code == 429:
-        raise ReplicateError("Replicate membatasi request (429). Coba lagi sebentar lagi.")
+        try:
+            wait = float(r.headers.get("Retry-After") or r.json().get("retry_after") or 10)
+        except (ValueError, TypeError):
+            wait = 10.0
+        raise RateLimited("Replicate membatasi request (429). Coba lagi sebentar lagi.", wait)
     raise ReplicateError(f"{what}: HTTP {r.status_code} {detail}".strip())
 
 
@@ -65,6 +75,21 @@ def _latest_version(token, model):
         raise ReplicateError(f"Model {model} tidak punya versi publik.")
     _version_cache[model] = ver
     return ver
+
+
+def _retry(fn, cancel=None, tries=8):
+    """Jalankan fn; bila kena batas laju (429) tunggu sesuai Retry-After lalu ulangi."""
+    for i in range(tries):
+        try:
+            return fn()
+        except RateLimited as e:
+            if i == tries - 1:
+                raise
+            end = time.time() + max(e.retry_after, 2) + 0.5 * i
+            while time.time() < end:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                time.sleep(0.5)
 
 
 def upload(token, path):
@@ -117,8 +142,8 @@ def format_segments(segments):
     return "\n".join(lines)
 
 
-def transcribe(path, token, model, language, hf_token=None, on_status=None, cancel=None, poll_sec=3):
-    """Jalankan seluruh alur. on_status(stage, msg) stage: upload|queued|running. Return (teks, bahasa)."""
+def run(path, token, model, language, hf_token=None, on_status=None, cancel=None, poll_sec=3):
+    """Jalankan seluruh alur. on_status(stage, msg) stage: upload|queued|running. Return output model (dict)."""
     say = on_status or (lambda *_: None)
 
     def check_cancel(pid=None):
@@ -129,18 +154,17 @@ def transcribe(path, token, model, language, hf_token=None, on_status=None, canc
 
     say("upload", "Mengunggah audio ke Replicate…")
     check_cancel()
-    url = upload(token, path)
+    url = _retry(lambda: upload(token, path), cancel)
     check_cancel()
     say("queued", "Menunggu Replicate…")
-    pred = _create(token, model, url, language, hf_token)
+    pred = _retry(lambda: _create(token, model, url, language, hf_token), cancel)
     pid = pred["id"]
     errors = 0
     while True:
         check_cancel(pid)
         status = pred.get("status")
         if status == "succeeded":
-            out = pred.get("output") or {}
-            return format_segments(out.get("segments")), out.get("detected_language")
+            return pred.get("output") or {}
         if status in ("failed", "canceled"):
             raise ReplicateError(f"Replicate {status}: {str(pred.get('error') or '')[:300]}")
         say("running" if status == "processing" else "queued",
@@ -153,3 +177,9 @@ def transcribe(path, token, model, language, hf_token=None, on_status=None, canc
             errors += 1                         # gangguan jaringan sesaat: tetap coba lagi
             if errors >= 8 or (isinstance(e, ReplicateError) and "tidak valid" in str(e)):
                 raise
+
+
+def transcribe(path, token, model, language, hf_token=None, on_status=None, cancel=None, poll_sec=3):
+    """Return (teks berformat, bahasa terdeteksi)."""
+    out = run(path, token, model, language, hf_token, on_status, cancel, poll_sec)
+    return format_segments(out.get("segments")), out.get("detected_language")

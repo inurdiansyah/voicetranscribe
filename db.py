@@ -62,6 +62,35 @@ def init_db():
             last_login TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS live_sessions (
+            id            TEXT PRIMARY KEY,
+            owner_email   TEXT,
+            status        TEXT NOT NULL DEFAULT 'recording',   -- recording|stopping|done|failed
+            created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            created_ts    REAL NOT NULL,
+            last_chunk_ts REAL NOT NULL,
+            stop_ts       REAL,
+            expected      INTEGER,                              -- jumlah potongan menurut klien saat Stop
+            final_pass    INTEGER NOT NULL DEFAULT 1,
+            transcript_id INTEGER,
+            error         TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS live_chunks (
+            session_id TEXT NOT NULL,
+            seq        INTEGER NOT NULL,
+            path       TEXT NOT NULL,
+            dur        REAL NOT NULL DEFAULT 0,
+            status     TEXT NOT NULL DEFAULT 'pending',        -- pending|processing|done|failed
+            segments   TEXT,                                    -- JSON [{start,text}] relatif ke awal potongan
+            attempts   INTEGER NOT NULL DEFAULT 0,
+            error      TEXT,
+            created_ts REAL NOT NULL,
+            PRIMARY KEY (session_id, seq)
+        )
+    """)
     existing = {r["name"] for r in conn.execute("PRAGMA table_info(transcripts)")}
     for col, coltype in _COLUMNS.items():
         if col not in existing:
@@ -218,3 +247,99 @@ def count_active_admins():
         return conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
     finally:
         conn.close()
+
+
+# ── Rekaman live (potongan audio dari browser, ditranskripsi bertahap) ───────
+def live_get_session(sid):
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT * FROM live_sessions WHERE id=?", (sid,)).fetchone()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def live_create_session(sid, owner_email, now):
+    _exec("INSERT OR IGNORE INTO live_sessions(id, owner_email, created_ts, last_chunk_ts) VALUES(?,?,?,?)",
+          (sid, owner_email, now, now))
+
+
+def live_add_chunk(sid, seq, path, dur, now):
+    """False bila potongan ini sudah ada (kiriman ulang dari klien)."""
+    conn = get_conn()
+    try:
+        cur = conn.execute("INSERT OR IGNORE INTO live_chunks(session_id, seq, path, dur, created_ts) VALUES(?,?,?,?,?)",
+                           (sid, seq, path, dur, now))
+        conn.execute("UPDATE live_sessions SET last_chunk_ts=? WHERE id=?", (now, sid))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def live_claim_chunk():
+    """Ambil 1 potongan 'pending' (urut waktu & seq) dan tandai 'processing'. None bila kosong."""
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        r = conn.execute("SELECT * FROM live_chunks WHERE status='pending' ORDER BY created_ts, seq LIMIT 1").fetchone()
+        if r:
+            conn.execute("UPDATE live_chunks SET status='processing', attempts=attempts+1 WHERE session_id=? AND seq=?",
+                         (r["session_id"], r["seq"]))
+        conn.commit()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def live_finish_chunk(sid, seq, segments_json):
+    _exec("UPDATE live_chunks SET status='done', segments=?, error=NULL WHERE session_id=? AND seq=?",
+          (segments_json, sid, seq))
+
+
+def live_fail_chunk(sid, seq, error, retry):
+    _exec("UPDATE live_chunks SET status=?, error=? WHERE session_id=? AND seq=?",
+          ("pending" if retry else "failed", (error or "")[:300], sid, seq))
+
+
+def live_chunks(sid):
+    conn = get_conn()
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM live_chunks WHERE session_id=? ORDER BY seq", (sid,))]
+    finally:
+        conn.close()
+
+
+def live_set_session(sid, **kw):
+    cols = ", ".join(f"{k}=?" for k in kw)
+    _exec(f"UPDATE live_sessions SET {cols} WHERE id=?", (*kw.values(), sid))
+
+
+def live_open_sessions():
+    conn = get_conn()
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM live_sessions WHERE status IN ('recording','stopping')")]
+    finally:
+        conn.close()
+
+
+def live_latest_done(owner_email, since_ts):
+    """Sesi live milik pengguna yang selesai dan menghasilkan transkrip sejak since_ts."""
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT * FROM live_sessions WHERE owner_email=? AND status IN ('done','failed') "
+                         "AND created_ts>=? ORDER BY created_ts DESC LIMIT 1", (owner_email, since_ts)).fetchone()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def live_reset_interrupted():
+    _exec("UPDATE live_chunks SET status='pending' WHERE status='processing'")
+
+
+def set_text(tid, text, model=None, status=None):
+    if status:
+        _exec("UPDATE transcripts SET text=?, model=COALESCE(?, model), status=? WHERE id=?", (text, model, status, tid))
+    else:
+        _exec("UPDATE transcripts SET text=?, model=COALESCE(?, model) WHERE id=?", (text, model, tid))
