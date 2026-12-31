@@ -44,6 +44,13 @@ def init_db():
             created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
     existing = {r["name"] for r in conn.execute("PRAGMA table_info(transcripts)")}
     for col, coltype in _COLUMNS.items():
         if col not in existing:
@@ -141,3 +148,22 @@ def update_name(tid, name):
 
 def delete_transcript(tid):
     _exec("DELETE FROM transcripts WHERE id=?", (tid,))
+
+
+# ── Settings (nilai rahasia sudah dienkripsi oleh pemanggil) ─────────────────
+def get_setting(key, default=None):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+    finally:
+        conn.close()
+
+
+def set_setting(key, value):
+    _exec("INSERT INTO settings(key, value, updated_at) VALUES(?,?,datetime('now','localtime')) "
+          "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (key, value))
+
+
+def delete_setting(key):
+    _exec("DELETE FROM settings WHERE key=?", (key,))

@@ -1,25 +1,25 @@
 """
-Satu sumber konfigurasi untuk semua path & parameter.
-Semua bisa di-override lewat environment variable (lihat .env.example).
+Satu sumber konfigurasi untuk semua path & parameter (override lewat env, lihat .env.example).
+Transkripsi memakai model di Replicate (third party) — tidak ada model lokal.
 """
 import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Satu-satunya tempat data hidup (DB, upload, model). Default: <repo>/data
+# Satu-satunya tempat data hidup (DB & upload). Default: <repo>/data
 DATA_DIR = os.path.abspath(os.environ.get("VT_DATA_DIR", os.path.join(BASE_DIR, "data")))
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
-MODELS_DIR = os.path.join(DATA_DIR, "models")
 DB_PATH = os.path.join(DATA_DIR, "transcripts.db")
 
-MODEL_NAME = os.environ.get("VT_MODEL", "large-v3-turbo")
-MODEL_QUANT = os.environ.get("VT_MODEL_QUANT", "q5_0")
-N_THREADS = int(os.environ.get("VT_THREADS", "2"))
-LANGUAGE = os.environ.get("VT_LANGUAGE", "id")
-CHUNK_SEC = 30
+# Default; semuanya bisa diubah dari halaman Pengaturan (tersimpan di DB)
+REPLICATE_MODEL = os.environ.get("VT_REPLICATE_MODEL", "victor-upmeet/whisperx")
+REPLICATE_API_BASE = os.environ.get("VT_REPLICATE_API_BASE", "https://api.replicate.com/v1")
+LANGUAGE = os.environ.get("VT_LANGUAGE", "id")          # "auto" = deteksi otomatis
+WORKERS = int(os.environ.get("VT_WORKERS", "3"))         # job paralel (cloud, bukan CPU lokal)
 
-# Kosong = tanpa password (HANYA aman jika sudah di belakang Cloudflare Access / localhost).
+# Kosong = tanpa login (HANYA aman jika di belakang Cloudflare Access / localhost).
 APP_PASSWORD = os.environ.get("VT_PASSWORD", "")
+# Master key untuk enkripsi API key di DB (AES-256-GCM). Simpan di luar DB (env), cadangkan di password manager.
+SECRET_KEY = os.environ.get("VT_SECRET_KEY", "")
 
-for _d in (DATA_DIR, UPLOAD_DIR, MODELS_DIR):
-    os.makedirs(_d, exist_ok=True)
+os.makedirs(UPLOAD_DIR, exist_ok=True)

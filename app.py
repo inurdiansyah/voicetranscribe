@@ -13,6 +13,9 @@ import streamlit as st
 import config
 import db
 import jobs
+import replicate_client
+import secrets_store
+import settings
 from audio_utils import SUPPORTED_INPUT, get_audio_duration
 
 st.set_page_config(page_title="VoiceTranscribe", page_icon="🎤", layout="wide")
@@ -45,6 +48,7 @@ ss.setdefault("selected", None)       # id transkrip yang sedang dilihat
 ss.setdefault("upload_map", {})       # file_id uploader -> id transkrip (cegah insert dobel tiap rerun)
 ss.setdefault("rename_id", None)
 ss.setdefault("uploader_key", 0)
+ss.setdefault("page", "main")      # "main" | "settings"
 
 
 def fmt_dur(s):
@@ -70,6 +74,7 @@ with st.sidebar:
     st.title("📜 History")
     q = st.text_input("Cari", placeholder="Cari transkrip…", label_visibility="collapsed")
     if st.button("✚ Baru", use_container_width=True, type="primary"):
+        ss.page = "main"
         ss.selected = None
         ss.uploader_key += 1
         st.rerun()
@@ -77,6 +82,7 @@ with st.sidebar:
         c1, c2 = st.columns([5, 1])
         label = f"{ICON.get(rec['status'], '')} {rec['name'][:30]}{'…' if len(rec['name']) > 30 else ''}"
         if c1.button(label, key=f"h{rec['id']}", use_container_width=True):
+            ss.page = "main"
             ss.selected = rec["id"]
             st.rerun()
         if c2.button("🗑️", key=f"d{rec['id']}", help="Hapus"):
@@ -90,8 +96,14 @@ with st.sidebar:
                     ss.selected = None
                 st.rerun()
 
+with st.sidebar:
+    st.divider()
+    if st.button("⚙️ Pengaturan", use_container_width=True):
+        ss.page = "settings"
+        st.rerun()
+
 st.title("🎤 VoiceTranscribe")
-st.caption(f"Self-hosted speech-to-text · whisper.cpp {config.MODEL_NAME} ({config.MODEL_QUANT})")
+st.caption(f"Speech-to-text · {settings.model()} di Replicate")
 
 
 # ── Panel progres: refresh otomatis HANYA bagian ini, tiap 3 detik ──────────
@@ -106,21 +118,15 @@ def job_panel(tid):
 
     if status in ("queued", "processing") and live:
         if live["state"] == "queued":
-            st.info(f"🕒 Dalam antrean (urutan {live['position']}). Akan jalan otomatis setelah job sebelumnya selesai.")
+            st.info(f"🕒 Dalam antrean (urutan {live['position']}).")
         else:
-            elapsed = time.time() - live["started_at"]
-            eta = ""
-            if live["progress"] > 0.02:
-                rem = elapsed / live["progress"] * (1 - live["progress"])
-                eta = f" · sisa ±{int(rem // 60)}m{int(rem % 60):02d}s"
-            st.progress(live["progress"])
-            st.caption(f"**{live['progress'] * 100:.0f}%** · {live['message']}{eta}")
-        if st.button("⏹ Stop", key=f"stop{tid}"):
+            elapsed = int(time.time() - live["started_at"])
+            st.info(f"⏳ {live['message']}  ·  {elapsed // 60}m{elapsed % 60:02d}s")
+            st.caption("Boleh tutup halaman ini — proses jalan di server. Estimasi: beberapa menit untuk rapat 1 jam "
+                       "(lebih lama jika Replicate cold start).")
+        if st.button("⏹ Batalkan", key=f"stop{tid}"):
             jobs.cancel(tid)
             st.rerun()
-        if rec["text"]:
-            st.markdown("**Preview (terus bertambah)**")
-            st.text_area("preview", rec["text"], height=250, label_visibility="collapsed", key=f"pv{tid}_{rec['last_chunk']}")
     else:
         # Job selesai / berhenti / gagal: render ulang penuh (fragment tidak dirender lagi -> polling berhenti)
         st.rerun()
@@ -170,25 +176,14 @@ def show_record(tid):
     if status == "uploaded":
         if rec.get("file_path") and os.path.exists(rec["file_path"]):
             st.audio(rec["file_path"])
-            resume = int(rec["last_chunk"] or 0)
-            if rec["duration_s"] and rec["duration_s"] > 120:
-                est = int(rec["duration_s"] * 1.0)
-                st.warning(f"⏳ Audio {fmt_dur(rec['duration_s'])} — estimasi ±{est // 60}–{int(est * 1.5) // 60} menit (CPU).")
-            c1, c2 = st.columns(2)
-            if c1.button("▶️ Lanjutkan transkripsi" if resume else "🚀 Mulai Transkripsi", type="primary",
-                         use_container_width=True):
+            if not settings.replicate_token():
+                st.warning("API key Replicate belum diisi — buka ⚙️ Pengaturan di sidebar.")
+            label = "🔁 Coba lagi" if rec.get("error") else "🚀 Mulai Transkripsi"
+            if st.button(label, type="primary", use_container_width=True):
                 jobs.enqueue(tid)
                 st.rerun()
-            if resume and c2.button("🔁 Ulangi dari awal", use_container_width=True):
-                jobs.enqueue(tid, restart=True)
-                st.rerun()
-            if resume:
-                st.info(f"Progres tersimpan: {resume} chunk selesai.")
         else:
             st.error("File audio tidak ditemukan di server.")
-        if rec["text"]:
-            st.markdown("**Teks parsial**")
-            st.text_area("parsial", rec["text"], height=250, label_visibility="collapsed")
 
     if status in ("queued", "processing"):
         job_panel(tid)
@@ -201,7 +196,7 @@ def show_record(tid):
             ss.rename_id = tid
             st.rerun()
         if t3.button("🔁 Transkripsi ulang", use_container_width=True):
-            jobs.enqueue(tid, restart=True)
+            jobs.enqueue(tid)
             st.rerun()
         if ss.rename_id == tid:
             new = st.text_input("Nama baru", value=rec["name"])
@@ -215,10 +210,67 @@ def show_record(tid):
             st.code(rec["text"], language=None, wrap_lines=True)
 
 
-if ss.selected is None:
+def show_settings():
+    st.subheader("⚙️ Pengaturan")
+    if not secrets_store.available():
+        st.error("`VT_SECRET_KEY` belum diset di server (.env) — API key tidak bisa disimpan terenkripsi di DB.")
+    try:
+        cur = settings.replicate_token()
+    except secrets_store.SecretError as e:
+        cur = None
+        st.error(str(e))
+    src = "DB (terenkripsi)" if settings.has("replicate_token") else ("env REPLICATE_API_TOKEN" if cur else "")
+    st.markdown("**Replicate API token**" + (f" — tersimpan: `{settings.mask(cur)}` ({src})" if cur else " — belum diisi"))
+    tok = st.text_input("Token baru", type="password", placeholder="r8_…  (kosongkan = tidak diubah)")
+    c1, c2, c3 = st.columns(3)
+    if c1.button("💾 Simpan token", type="primary", use_container_width=True, disabled=not secrets_store.available()):
+        if tok.strip():
+            try:
+                user = replicate_client.verify(tok.strip())
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Token ditolak: {e}")
+            else:
+                settings.put("replicate_token", tok)
+                st.success(f"Tersimpan (akun Replicate: {user}).")
+                st.rerun()
+        else:
+            st.info("Isi token dulu.")
+    if c2.button("🧪 Tes token tersimpan", use_container_width=True, disabled=not cur):
+        try:
+            st.success(f"OK — akun Replicate: {replicate_client.verify(cur)}")
+        except Exception as e:  # noqa: BLE001
+            st.error(str(e))
+    if c3.button("🗑️ Hapus token", use_container_width=True, disabled=not settings.has("replicate_token")):
+        settings.put("replicate_token", "")
+        st.rerun()
+
+    st.divider()
+    model = st.text_input("Model Replicate", value=settings.model(), help="owner/name atau owner/name:versi")
+    langs = {"id": "Indonesia", "en": "English", "auto": "Deteksi otomatis"}
+    cur_lang = settings.language() if settings.language() in langs else "auto"
+    lang = st.selectbox("Bahasa audio", list(langs), index=list(langs).index(cur_lang), format_func=langs.get)
+    hf_set = settings.has("hf_token")
+    hf = st.text_input("Hugging Face token (opsional — aktifkan pemisahan pembicara)", type="password",
+                       placeholder="terisi — kosongkan untuk tidak mengubah" if hf_set else "hf_…")
+    if st.button("💾 Simpan pengaturan"):
+        settings.put("replicate_model", model)
+        settings.put("language", lang)
+        if hf.strip():
+            settings.put("hf_token", hf)
+        st.success("Tersimpan.")
+    if hf_set and st.button("Hapus HF token"):
+        settings.put("hf_token", "")
+        st.rerun()
+    st.caption("Key tersimpan terenkripsi (AES-256-GCM) di DB; master key = `VT_SECRET_KEY` di server. "
+               "Tarif Replicate dibayar per pemakaian di akun kamu.")
+
+
+if ss.page == "settings":
+    show_settings()
+elif ss.selected is None:
     show_new()
 else:
     show_record(ss.selected)
 
 st.divider()
-st.caption("VoiceTranscribe · whisper.cpp · SQLite")
+st.caption("VoiceTranscribe · Replicate · SQLite")

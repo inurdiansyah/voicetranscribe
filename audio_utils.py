@@ -43,19 +43,18 @@ def get_audio_duration(path):
     return round(int(h) * 3600 + int(mi) * 60 + float(s), 1)
 
 
-def wav_path_for(path):
-    """Lokasi WAV 16 kHz hasil konversi untuk sebuah file upload (deterministik)."""
-    return os.path.splitext(path)[0] + ".16k.wav"
+def compressed_path_for(path):
+    return os.path.splitext(path)[0] + ".16k.mp3"
 
 
-def ensure_wav(path):
-    """Konversi ke WAV 16 kHz mono bila belum ada. Kembalikan path WAV."""
-    out = wav_path_for(path)
+def ensure_compressed(path):
+    """Mono 16 kHz mp3 ~32 kbps (1 jam ~ 14 MB) untuk upload ke Replicate. Cache di samping file asli."""
+    out = compressed_path_for(path)
     if os.path.exists(out) and os.path.getsize(out) > 0:
         return out
-    tmp = out + ".part.wav"
+    tmp = out + ".part.mp3"
     r = subprocess.run(
-        [ffmpeg_bin(), "-y", "-i", path, "-vn", "-ar", str(TARGET_SR), "-ac", "1", "-sample_fmt", "s16", tmp],
+        [ffmpeg_bin(), "-y", "-i", path, "-vn", "-ar", str(TARGET_SR), "-ac", "1", "-b:a", "32k", tmp],
         capture_output=True, text=True,
     )
     if r.returncode != 0:
@@ -65,13 +64,3 @@ def ensure_wav(path):
         raise RuntimeError(f"FFmpeg gagal: {lines[-1] if lines else r.returncode}")
     os.replace(tmp, out)
     return out
-
-
-def extract_chunk(wav, start_sec, dur_sec, out_path):
-    r = subprocess.run(
-        [ffmpeg_bin(), "-y", "-ss", str(start_sec), "-t", str(dur_sec), "-i", wav,
-         "-ar", str(TARGET_SR), "-ac", "1", out_path],
-        capture_output=True, timeout=300,
-    )
-    if r.returncode != 0 or not os.path.exists(out_path):
-        raise RuntimeError("Gagal memotong chunk audio")
