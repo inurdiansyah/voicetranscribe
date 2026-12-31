@@ -15,6 +15,7 @@ _COLUMNS = {
     "run_token": "TEXT",
     "last_chunk": "INTEGER NOT NULL DEFAULT 0",
     "error": "TEXT",
+    "owner_email": "TEXT",
 }
 
 
@@ -51,6 +52,16 @@ def init_db():
             updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            email      TEXT PRIMARY KEY,
+            name       TEXT,
+            role       TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','member')),
+            status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+            created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            last_login TEXT
+        )
+    """)
     existing = {r["name"] for r in conn.execute("PRAGMA table_info(transcripts)")}
     for col, coltype in _COLUMNS.items():
         if col not in existing:
@@ -69,14 +80,14 @@ def _exec(sql, params=()):
         conn.close()
 
 
-def insert_uploaded(name, filename, file_path, duration_s):
+def insert_uploaded(name, filename, file_path, duration_s, owner_email=None):
     """Simpan segera setelah upload (sebelum transkripsi). Return id."""
     conn = get_conn()
     try:
         cur = conn.execute(
-            "INSERT INTO transcripts (name, filename, file_path, duration_s, text, status) "
-            "VALUES (?, ?, ?, ?, '', 'uploaded')",
-            (name, filename, file_path, duration_s),
+            "INSERT INTO transcripts (name, filename, file_path, duration_s, text, status, owner_email) "
+            "VALUES (?, ?, ?, ?, '', 'uploaded', ?)",
+            (name, filename, file_path, duration_s, owner_email),
         )
         conn.commit()
         return cur.lastrowid
@@ -113,22 +124,20 @@ def reset_interrupted():
     _exec("UPDATE transcripts SET status='uploaded' WHERE status IN ('queued','processing')")
 
 
-def search_transcripts(query="", limit=100, offset=0):
+def search_transcripts(query="", limit=100, offset=0, owner_email=None):
+    """owner_email=None -> semua (admin); selain itu hanya milik email tsb (member)."""
     conn = get_conn()
     try:
+        where, params = [], []
         if query:
-            like = f"%{query}%"
-            rows = conn.execute(
-                "SELECT * FROM transcripts WHERE name LIKE ? OR text LIKE ? "
-                "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-                (like, like, limit, offset),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM transcripts ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-                (limit, offset),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            where.append("(name LIKE ? OR text LIKE ?)")
+            params += [f"%{query}%"] * 2
+        if owner_email is not None:
+            where.append("owner_email = ?")
+            params.append(owner_email)
+        sql = "SELECT * FROM transcripts" + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        return [dict(r) for r in conn.execute(sql, params + [limit, offset]).fetchall()]
     finally:
         conn.close()
 
@@ -167,3 +176,45 @@ def set_setting(key, value):
 
 def delete_setting(key):
     _exec("DELETE FROM settings WHERE key=?", (key,))
+
+
+# ── Users (login Google) ─────────────────────────────────────────────────────
+def get_user(email):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE email=?", (email.lower(),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_users():
+    conn = get_conn()
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM users ORDER BY role, email").fetchall()]
+    finally:
+        conn.close()
+
+
+def add_user(email, role="member", name=None):
+    _exec("INSERT OR IGNORE INTO users(email, name, role) VALUES(?,?,?)", (email.lower(), name, role))
+
+
+def update_user(email, role=None, status=None):
+    if role:
+        _exec("UPDATE users SET role=? WHERE email=?", (role, email.lower()))
+    if status:
+        _exec("UPDATE users SET status=? WHERE email=?", (status, email.lower()))
+
+
+def touch_login(email, name=None):
+    _exec("UPDATE users SET last_login=datetime('now','localtime'), name=COALESCE(?, name) WHERE email=?",
+          (name, email.lower()))
+
+
+def count_active_admins():
+    conn = get_conn()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
+    finally:
+        conn.close()

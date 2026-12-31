@@ -10,6 +10,7 @@ import uuid
 
 import streamlit as st
 
+import auth
 import config
 import db
 import jobs
@@ -31,17 +32,75 @@ def _boot():
 
 _boot()
 
-# ── Gate password (opsional, via VT_PASSWORD) ───────────────────────────────
-if config.APP_PASSWORD and not st.session_state.get("auth_ok"):
-    st.title("🎤 VoiceTranscribe")
-    pw = st.text_input("Password", type="password")
-    if st.button("Masuk", type="primary"):
-        if hmac.compare_digest(pw.encode(), config.APP_PASSWORD.encode()):
-            st.session_state.auth_ok = True
-            st.rerun()
+# ── Autentikasi ─────────────────────────────────────────────────────────────
+GOOGLE = auth.google_configured(st.secrets)
+auth.seed_admins()
+
+LOGIN_CSS = """
+<style>
+.vt-hero{max-width:460px;margin:8vh auto 0;text-align:center}
+.vt-hero h1{font-size:2rem;margin-bottom:.2rem}
+.vt-hero p{opacity:.75}
+.vt-note{max-width:460px;margin:1.2rem auto 0;text-align:center;font-size:.85rem;opacity:.65}
+.vt-steps{max-width:460px;margin:1.2rem auto;text-align:left;opacity:.85}
+</style>
+"""
+
+
+def login_page(problem=None, email=None):
+    st.markdown(LOGIN_CSS, unsafe_allow_html=True)
+    st.markdown('<div class="vt-hero"><h1>🎤 VoiceTranscribe</h1>'
+                '<p>Rekaman rapat jadi teks, tanpa ribet.</p></div>', unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        if problem == "domain":
+            st.error(f"**{email}** bukan akun @{config.ALLOWED_DOMAIN}. Masuk dengan akun kantor.")
+        elif problem == "not_invited":
+            st.warning(f"**{email}** belum terdaftar. Minta admin menambahkan akun Anda.")
+        elif problem == "unverified":
+            st.error("Email Google belum terverifikasi.")
+        if problem:
+            if st.button("Coba akun lain", use_container_width=True):
+                st.logout()
         else:
-            st.error("Password salah")
-    st.stop()
+            st.button("Masuk dengan Google", type="primary", use_container_width=True, on_click=st.login)
+        st.markdown(f'<div class="vt-note">Hanya akun @{config.ALLOWED_DOMAIN}. '
+                    'Audio diproses oleh Replicate (pihak ketiga).</div>', unsafe_allow_html=True)
+
+
+if GOOGLE:
+    if not st.user.is_logged_in:
+        login_page()
+        st.stop()
+    _status, _u = auth.evaluate(st.user.get("email"), st.user.get("email_verified"))
+    if _status != "ok":
+        login_page(_status, st.user.get("email"))
+        st.stop()
+    if not st.session_state.get("_login_logged"):
+        db.touch_login(_u["email"], st.user.get("name"))
+        st.session_state["_login_logged"] = True
+    ME = {"email": _u["email"], "name": st.user.get("name") or _u["email"], "role": _u["role"]}
+else:
+    # Fallback (Google belum dikonfigurasi): password bersama; semua pengguna = admin.
+    if config.APP_PASSWORD and not st.session_state.get("auth_ok"):
+        st.title("🎤 VoiceTranscribe")
+        pw = st.text_input("Password", type="password")
+        if st.button("Masuk", type="primary"):
+            if hmac.compare_digest(pw.encode(), config.APP_PASSWORD.encode()):
+                st.session_state.auth_ok = True
+                st.rerun()
+            else:
+                st.error("Password salah")
+        st.stop()
+    ME = {"email": "local", "name": "Lokal", "role": "admin"}
+
+IS_ADMIN = ME["role"] == "admin"
+SCOPE = None if IS_ADMIN else ME["email"]      # filter history: admin lihat semua, member hanya miliknya
+
+
+def can_access(rec):
+    return rec is not None and (IS_ADMIN or rec.get("owner_email") == ME["email"])
+
 
 ss = st.session_state
 ss.setdefault("selected", None)       # id transkrip yang sedang dilihat
@@ -78,7 +137,7 @@ with st.sidebar:
         ss.selected = None
         ss.uploader_key += 1
         st.rerun()
-    for rec in db.search_transcripts(query=q, limit=100):
+    for rec in db.search_transcripts(query=q, limit=100, owner_email=SCOPE):
         c1, c2 = st.columns([5, 1])
         label = f"{ICON.get(rec['status'], '')} {rec['name'][:30]}{'…' if len(rec['name']) > 30 else ''}"
         if c1.button(label, key=f"h{rec['id']}", use_container_width=True):
@@ -98,9 +157,17 @@ with st.sidebar:
 
 with st.sidebar:
     st.divider()
-    if st.button("⚙️ Pengaturan", use_container_width=True):
-        ss.page = "settings"
-        st.rerun()
+    if GOOGLE:
+        st.caption(f"👤 {ME['name']}  \n{ME['email']} · **{'Admin' if IS_ADMIN else 'Member'}**")
+    if IS_ADMIN:
+        if st.button("⚙️ Pengaturan", use_container_width=True):
+            ss.page = "settings"
+            st.rerun()
+        if GOOGLE and st.button("👥 Pengguna", use_container_width=True):
+            ss.page = "users"
+            st.rerun()
+    if GOOGLE and st.button("Keluar", use_container_width=True):
+        st.logout()
 
 st.title("🎤 VoiceTranscribe")
 st.caption(f"Speech-to-text · {settings.model()} di Replicate")
@@ -110,7 +177,7 @@ st.caption(f"Speech-to-text · {settings.model()} di Replicate")
 @st.fragment(run_every=3)
 def job_panel(tid):
     rec = db.get_transcript(tid)
-    if rec is None:
+    if not can_access(rec):
         st.info("Transkrip tidak ditemukan.")
         return
     status = rec["status"]
@@ -149,7 +216,8 @@ def show_new():
             os.remove(path)
             st.error("File tidak bisa dibaca sebagai audio.")
             return
-        tid = db.insert_uploaded(os.path.splitext(f.name)[0][:100], f.name, path, dur)
+        tid = db.insert_uploaded(os.path.splitext(f.name)[0][:100], f.name, path, dur,
+                                 owner_email=ME["email"] if GOOGLE else None)
         ss.upload_map[f.file_id] = tid
     ss.selected = ss.upload_map[f.file_id]
     ss.uploader_key += 1          # kosongkan uploader; file sudah aman di DB
@@ -158,9 +226,9 @@ def show_new():
 
 def show_record(tid):
     rec = db.get_transcript(tid)
-    if rec is None:
+    if not can_access(rec):
         ss.selected = None
-        st.info("Transkrip sudah dihapus.")
+        st.info("Transkrip tidak ditemukan.")
         return
     st.subheader(rec["name"])
     st.caption(f"**File:** {rec['filename']} · **Durasi:** {fmt_dur(rec['duration_s'])} · "
@@ -177,7 +245,7 @@ def show_record(tid):
         if rec.get("file_path") and os.path.exists(rec["file_path"]):
             st.audio(rec["file_path"])
             if not settings.replicate_token():
-                st.warning("API key Replicate belum diisi — buka ⚙️ Pengaturan di sidebar.")
+                st.warning("API key Replicate belum diisi — " + ("buka ⚙️ Pengaturan di sidebar." if IS_ADMIN else "minta admin mengisinya."))
             label = "🔁 Coba lagi" if rec.get("error") else "🚀 Mulai Transkripsi"
             if st.button(label, type="primary", use_container_width=True):
                 jobs.enqueue(tid)
@@ -208,6 +276,41 @@ def show_record(tid):
         st.text_area("hasil", rec["text"], height=350, label_visibility="collapsed")
         with st.expander("📋 Salin cepat (tombol copy di pojok kanan atas)"):
             st.code(rec["text"], language=None, wrap_lines=True)
+
+
+def show_users():
+    st.subheader("👥 Pengguna")
+    st.caption(f"Hanya akun @{config.ALLOWED_DOMAIN} yang bisa masuk, dan harus terdaftar di sini.")
+    with st.form("add_user", clear_on_submit=True):
+        c1, c2, c3 = st.columns([3, 1, 1])
+        email = c1.text_input("Email", placeholder=f"nama@{config.ALLOWED_DOMAIN}", label_visibility="collapsed")
+        role = c2.selectbox("Role", ["member", "admin"], label_visibility="collapsed")
+        if c3.form_submit_button("➕ Tambah", use_container_width=True):
+            e = email.strip().lower()
+            if not e.endswith("@" + config.ALLOWED_DOMAIN) or e.count("@") != 1:
+                st.error(f"Email harus @{config.ALLOWED_DOMAIN}.")
+            elif db.get_user(e):
+                st.info("Sudah terdaftar.")
+            else:
+                db.add_user(e, role=role)
+                st.rerun()
+    for u in db.list_users():
+        c1, c2, c3, c4 = st.columns([4, 1.4, 1.4, 2])
+        c1.markdown(f"**{u['name'] or u['email']}**  \n{u['email']}" + (f"  \n_login terakhir {u['last_login']}_" if u["last_login"] else ""))
+        me = u["email"] == ME["email"]
+        new_role = c2.selectbox("role", ["member", "admin"], index=0 if u["role"] == "member" else 1,
+                                key=f"r_{u['email']}", label_visibility="collapsed", disabled=me)
+        active = u["status"] == "active"
+        new_active = c3.toggle("Aktif", value=active, key=f"a_{u['email']}", disabled=me)
+        if me:
+            c4.caption("(Anda)")
+        elif new_role != u["role"] or new_active != active:
+            if (u["role"] == "admin" and active and (new_role != "admin" or not new_active)
+                    and db.count_active_admins() <= 1):
+                c4.error("Minimal 1 admin aktif.")
+            elif c4.button("Simpan", key=f"s_{u['email']}"):
+                db.update_user(u["email"], role=new_role, status="active" if new_active else "disabled")
+                st.rerun()
 
 
 def show_settings():
@@ -265,8 +368,10 @@ def show_settings():
                "Tarif Replicate dibayar per pemakaian di akun kamu.")
 
 
-if ss.page == "settings":
+if ss.page == "settings" and IS_ADMIN:
     show_settings()
+elif ss.page == "users" and IS_ADMIN and GOOGLE:
+    show_users()
 elif ss.selected is None:
     show_new()
 else:
