@@ -4,11 +4,15 @@ Semua pekerjaan berat ada di jobs.py (worker thread), state permanen di SQLite.
 UI hanya membaca DB + jobs.info(); st.session_state hanya untuk pilihan tampilan.
 """
 import hmac
+import html
 import os
 import time
 import uuid
 
+import json
+
 import streamlit as st
+import streamlit.components.v1 as components
 
 import auth
 import config
@@ -17,9 +21,11 @@ import jobs
 import replicate_client
 import secrets_store
 import settings
+import ui
 from audio_utils import SUPPORTED_INPUT, get_audio_duration
 
-st.set_page_config(page_title="VoiceTranscribe", page_icon="🎤", layout="wide")
+st.set_page_config(page_title="Transcriber", page_icon="🎤", layout="wide")
+ui.inject()
 
 
 @st.cache_resource
@@ -36,38 +42,36 @@ _boot()
 GOOGLE = auth.google_configured(st.secrets)
 auth.seed_admins()
 
-LOGIN_CSS = """
-<style>
-.vt-hero{max-width:460px;margin:8vh auto 0;text-align:center}
-.vt-hero h1{font-size:2rem;margin-bottom:.2rem}
-.vt-hero p{opacity:.75}
-.vt-note{max-width:460px;margin:1.2rem auto 0;text-align:center;font-size:.85rem;opacity:.65}
-.vt-steps{max-width:460px;margin:1.2rem auto;text-align:left;opacity:.85}
-div[data-testid="stButton"] button[kind="primary"]{background:#fff;color:#1f1f1f;border:1px solid #dadce0;font-weight:600}
-div[data-testid="stButton"] button[kind="primary"]:hover{background:#f6f9fe;border-color:#d2e3fc;color:#1f1f1f}
-</style>
-"""
-
-
 def login_page(problem=None, email=None):
-    st.markdown(LOGIN_CSS, unsafe_allow_html=True)
-    st.markdown('<div class="vt-hero"><h1>🎤 VoiceTranscribe</h1>'
-                '<p>Rekaman rapat jadi teks, tanpa ribet.</p></div>', unsafe_allow_html=True)
-    _, mid, _ = st.columns([1, 2, 1])
-    with mid:
-        if problem == "domain":
-            st.error(f"**{email}** bukan akun @{config.ALLOWED_DOMAIN}. Masuk dengan akun kantor.")
-        elif problem == "not_invited":
-            st.warning(f"**{email}** belum terdaftar. Minta admin menambahkan akun Anda.")
-        elif problem == "unverified":
-            st.error("Email Google belum terverifikasi.")
-        if problem:
-            if st.button("Coba akun lain", use_container_width=True):
-                st.logout()
-        else:
-            st.button("Masuk dengan Google", type="primary", use_container_width=True, on_click=st.login)
-        st.markdown(f'<div class="vt-note">Hanya akun @{config.ALLOWED_DOMAIN}. '
-                    'Audio diproses oleh Replicate (pihak ketiga).</div>', unsafe_allow_html=True)
+    left, right = st.columns([1.1, 1], gap="large")
+    with left:
+        with st.container(key="aside"):
+            st.markdown(f"""{ui.brand()}
+<h1>Rekaman rapat jadi teks, tanpa ribet.</h1>
+<p class="lead">Unggah rekaman, tunggu transkripsi selesai, lalu salin hasilnya ke Claude atau Outline.</p>
+<div class="row"><div class="n">1</div><div><b>Unggah rekaman</b><span>mp3, m4a, wav, mp4 hingga 500 MB</span></div></div>
+<div class="row"><div class="n">2</div><div><b>Transkripsi otomatis</b><span>WhisperX di Replicate, per segmen dengan timestamp</span></div></div>
+<div class="row"><div class="n">3</div><div><b>Salin semua</b><span>Satu klik, siap ditempel ke Claude atau Outline</span></div></div>
+<div class="foot">Khusus tim Zero One Group</div>""", unsafe_allow_html=True)
+    with right:
+        with st.container(key="logincard"):
+            st.markdown(f'<div class="vt-mbrand"><div class="vt-logo">{ui.LOGO.format(s=26)}</div></div>'
+                        '<h2>Masuk ke Transcriber</h2><p class="sub">Gunakan akun Google kantor Anda.</p>',
+                        unsafe_allow_html=True)
+            if problem == "domain":
+                st.error(f"**Akun ini tidak diizinkan.** {email} bukan akun @{config.ALLOWED_DOMAIN}. "
+                         "Pilih akun kantor Anda.")
+            elif problem == "not_invited":
+                st.warning(f"**Akun belum terdaftar.** {email} belum diundang. Minta admin menambahkan Anda.")
+            elif problem == "unverified":
+                st.error("**Email Google belum terverifikasi.** Verifikasi email Anda di Google lalu coba lagi.")
+            if problem:
+                if st.button("Coba akun lain", key="google_login", use_container_width=True):
+                    st.logout()
+            else:
+                st.button("Masuk dengan Google", key="google_login", use_container_width=True, on_click=st.login)
+            st.markdown(f'<div class="vt-login-note">Hanya akun <code>@{config.ALLOWED_DOMAIN}</code><br><br>'
+                        'Audio diproses oleh Replicate (pihak ketiga).</div>', unsafe_allow_html=True)
 
 
 if GOOGLE:
@@ -81,11 +85,12 @@ if GOOGLE:
     if not st.session_state.get("_login_logged"):
         db.touch_login(_u["email"], st.user.get("name"))
         st.session_state["_login_logged"] = True
-    ME = {"email": _u["email"], "name": st.user.get("name") or _u["email"], "role": _u["role"]}
+    ME = {"email": _u["email"], "name": st.user.get("name") or _u["email"], "role": _u["role"],
+          "picture": st.user.get("picture")}
 else:
     # Fallback (Google belum dikonfigurasi): password bersama; semua pengguna = admin.
     if config.APP_PASSWORD and not st.session_state.get("auth_ok"):
-        st.title("🎤 VoiceTranscribe")
+        ui.topbar("", "", "", show_user=False)
         pw = st.text_input("Password", type="password")
         if st.button("Masuk", type="primary"):
             if hmac.compare_digest(pw.encode(), config.APP_PASSWORD.encode()):
@@ -94,7 +99,7 @@ else:
             else:
                 st.error("Password salah")
         st.stop()
-    ME = {"email": "local", "name": "Lokal", "role": "admin"}
+    ME = {"email": "local", "name": "Lokal", "role": "admin", "picture": None}
 
 IS_ADMIN = ME["role"] == "admin"
 SCOPE = None if IS_ADMIN else ME["email"]      # filter history: admin lihat semua, member hanya miliknya
@@ -132,21 +137,23 @@ ICON = {"uploaded": "📤", "queued": "🕒", "processing": "⏳", "done": "✅"
 
 # ── Sidebar: history ────────────────────────────────────────────────────────
 with st.sidebar:
-    st.title("📜 History")
-    q = st.text_input("Cari", placeholder="Cari transkrip…", label_visibility="collapsed")
-    if st.button("✚ Baru", use_container_width=True, type="primary"):
+    st.markdown(ui.brand(), unsafe_allow_html=True)
+    st.markdown('<div style="height:14px"></div>', unsafe_allow_html=True)
+    if st.button("＋  Transkripsi baru", use_container_width=True, type="primary"):
         ss.page = "main"
         ss.selected = None
         ss.uploader_key += 1
         st.rerun()
+    st.markdown(f'<div class="vt-sb-title">Riwayat{"" if IS_ADMIN else " saya"}</div>', unsafe_allow_html=True)
+    q = st.text_input("Cari", placeholder="Cari transkrip…", label_visibility="collapsed")
     for rec in db.search_transcripts(query=q, limit=100, owner_email=SCOPE):
-        c1, c2 = st.columns([5, 1])
+        c1, c2 = st.columns([6, 1], gap="small")
         label = f"{ICON.get(rec['status'], '')} {rec['name'][:30]}{'…' if len(rec['name']) > 30 else ''}"
-        if c1.button(label, key=f"h{rec['id']}", use_container_width=True):
+        if c1.button(label, key=f"hist_{'sel_' if ss.selected == rec['id'] and ss.page == 'main' else ''}{rec['id']}", use_container_width=True):
             ss.page = "main"
             ss.selected = rec["id"]
             st.rerun()
-        if c2.button("🗑️", key=f"d{rec['id']}", help="Hapus"):
+        if c2.button("🗑️", key=f"del_{rec['id']}", help="Hapus"):
             jobs.cancel(rec["id"])
             if rec["status"] in ("queued", "processing"):
                 st.warning("Job dihentikan; klik hapus sekali lagi setelah berhenti.")
@@ -158,9 +165,7 @@ with st.sidebar:
                 st.rerun()
 
 with st.sidebar:
-    st.divider()
-    if GOOGLE:
-        st.caption(f"👤 {ME['name']}  \n{ME['email']} · **{'Admin' if IS_ADMIN else 'Member'}**")
+    st.markdown('<div class="vt-sb-title">Akun</div>', unsafe_allow_html=True)
     if IS_ADMIN:
         if st.button("⚙️ Pengaturan", use_container_width=True):
             ss.page = "settings"
@@ -171,8 +176,7 @@ with st.sidebar:
     if GOOGLE and st.button("Keluar", use_container_width=True):
         st.logout()
 
-st.title("🎤 VoiceTranscribe")
-st.caption(f"Speech-to-text · {settings.model()} di Replicate")
+ui.topbar(ME["name"], ME["email"], "Admin" if IS_ADMIN else "Member", ME.get("picture"), show_user=GOOGLE)
 
 
 # ── Panel progres: refresh otomatis HANYA bagian ini, tiap 3 detik ──────────
@@ -202,10 +206,18 @@ def job_panel(tid):
 
 
 def show_new():
+    st.markdown('<div class="vt-hero"><h1>Unggah rekaman rapat</h1>'
+                '<p>Seret file ke sini atau pilih dari perangkat. Hasil transkripsi muncul di halaman ini dan tersimpan di riwayat.</p></div>',
+                unsafe_allow_html=True)
     key = f"uploader_{ss.uploader_key}"
-    f = st.file_uploader("Pilih file audio / video", key=key,
+    f = st.file_uploader("Pilih file audio / video", key=key, label_visibility="collapsed",
                          type=sorted(e.lstrip(".") for e in SUPPORTED_INPUT))
     if not f:
+        st.markdown(f"""<div class="vt-steps">
+<div class="vt-step"><div class="n">1</div><b>Unggah rekaman</b><span>mp3, m4a, wav, mp4, webm hingga 500 MB</span></div>
+<div class="vt-step"><div class="n">2</div><b>Transkripsi otomatis</b><span>{settings.model()} di Replicate, bertimestamp</span></div>
+<div class="vt-step"><div class="n">3</div><b>Salin semua</b><span>Satu klik, siap ditempel ke Claude atau Outline</span></div></div>""",
+                    unsafe_allow_html=True)
         return
     if f.file_id not in ss.upload_map:
         ext = os.path.splitext(f.name)[1].lower()
@@ -232,11 +244,12 @@ def show_record(tid):
         ss.selected = None
         st.info("Transkrip tidak ditemukan.")
         return
-    st.subheader(rec["name"])
-    st.caption(f"**File:** {rec['filename']} · **Durasi:** {fmt_dur(rec['duration_s'])} · "
-               f"**Dibuat:** {rec['created_at']}" + (f" · **Model:** {rec['model']}" if rec["model"] else ""))
-
     status = rec["status"]
+    st.markdown(f'<div class="vt-hero"><h1>{html.escape(rec["name"])} &nbsp;{ui.status_pill(status)}</h1></div>',
+                unsafe_allow_html=True)
+    ui.pills([("File", rec["filename"]), ("Durasi", fmt_dur(rec["duration_s"])), ("Dibuat", rec["created_at"])]
+             + ([("Model", rec["model"])] if rec["model"] else []))
+
     if status in ("queued", "processing") and tid not in jobs.active_ids():
         db.set_status(tid, "uploaded")      # worker tidak ada (crash) -> bisa dilanjutkan
         st.rerun()
@@ -274,14 +287,28 @@ def show_record(tid):
                 db.update_name(tid, new.strip() or rec["name"])
                 ss.rename_id = None
                 st.rerun()
-        st.markdown("**Hasil Transkripsi**")
-        st.text_area("hasil", rec["text"], height=350, label_visibility="collapsed")
-        with st.expander("📋 Salin cepat (tombol copy di pojok kanan atas)"):
-            st.code(rec["text"], language=None, wrap_lines=True)
+        st.markdown("##### Hasil transkripsi")
+        copy_button(rec["text"])
+        st.text_area("hasil", rec["text"], height=380, label_visibility="collapsed")
+
+
+def copy_button(text):
+    """Tombol 'Salin semua' (JS clipboard di iframe; fallback execCommand)."""
+    payload = json.dumps(text)
+    components.html(f"""
+<button id="b" style="width:100%;height:44px;border-radius:10px;border:0;cursor:pointer;font:600 14px Inter,system-ui,sans-serif;
+ color:#fff;background:linear-gradient(135deg,#6366f1,#8b5cf6);box-shadow:0 6px 18px rgba(99,102,241,.35)">📋 Salin semua</button>
+<script>
+const t={payload}, b=document.getElementById('b');
+b.onclick=async()=>{{
+  try{{await navigator.clipboard.writeText(t)}}catch(e){{
+    const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}}
+  b.textContent='✅ Tersalin';setTimeout(()=>b.textContent='📋 Salin semua',1800)}};
+</script>""", height=52)
 
 
 def show_users():
-    st.subheader("👥 Pengguna")
+    st.markdown('<div class="vt-hero"><h1>Pengguna</h1></div>', unsafe_allow_html=True)
     st.caption(f"Hanya akun @{config.ALLOWED_DOMAIN} yang bisa masuk, dan harus terdaftar di sini.")
     with st.form("add_user", clear_on_submit=True):
         c1, c2, c3 = st.columns([3, 1, 1])
@@ -298,7 +325,10 @@ def show_users():
                 st.rerun()
     for u in db.list_users():
         c1, c2, c3, c4 = st.columns([4, 1.4, 1.4, 2])
-        c1.markdown(f"**{u['name'] or u['email']}**  \n{u['email']}" + (f"  \n_login terakhir {u['last_login']}_" if u["last_login"] else ""))
+        c1.markdown(f'<div style="line-height:1.4"><b>{html.escape(u["name"] or u["email"].split("@")[0])}</b><br>'
+                    f'<span style="color:#9aa1b2;font-size:13px">{html.escape(u["email"])}'
+                    + (f' · login terakhir {u["last_login"]}' if u["last_login"] else " · belum pernah login")
+                    + "</span></div>", unsafe_allow_html=True)
         me = u["email"] == ME["email"]
         new_role = c2.selectbox("role", ["member", "admin"], index=0 if u["role"] == "member" else 1,
                                 key=f"r_{u['email']}", label_visibility="collapsed", disabled=me)
@@ -316,7 +346,7 @@ def show_users():
 
 
 def show_settings():
-    st.subheader("⚙️ Pengaturan")
+    st.markdown('<div class="vt-hero"><h1>Pengaturan</h1></div>', unsafe_allow_html=True)
     if not secrets_store.available():
         st.error("`VT_SECRET_KEY` belum diset di server (.env) — API key tidak bisa disimpan terenkripsi di DB.")
     try:
@@ -379,5 +409,4 @@ elif ss.selected is None:
 else:
     show_record(ss.selected)
 
-st.divider()
-st.caption("VoiceTranscribe · Replicate · SQLite")
+st.markdown('<div style="height:30px"></div><div class="vt-login-note">Transcriber · Replicate · SQLite</div>', unsafe_allow_html=True)
