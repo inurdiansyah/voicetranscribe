@@ -43,6 +43,8 @@ LOGIN_CSS = """
 .vt-hero p{opacity:.75}
 .vt-note{max-width:460px;margin:1.2rem auto 0;text-align:center;font-size:.85rem;opacity:.65}
 .vt-steps{max-width:460px;margin:1.2rem auto;text-align:left;opacity:.85}
+div[data-testid="stButton"] button[kind="primary"]{background:#fff;color:#1f1f1f;border:1px solid #dadce0;font-weight:600}
+div[data-testid="stButton"] button[kind="primary"]:hover{background:#f6f9fe;border-color:#d2e3fc;color:#1f1f1f}
 </style>
 """
 

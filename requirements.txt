@@ -1,5 +1,6 @@
 streamlit>=1.42
 Authlib>=1.3.2   # dibutuhkan st.login (OIDC)
+httpx>=0.27       # dibutuhkan Authlib (starlette client)
 requests>=2.31
 cryptography>=42
 imageio-ffmpeg>=0.5   # fallback bila ffmpeg tidak ada di PATH

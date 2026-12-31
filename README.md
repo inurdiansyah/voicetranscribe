@@ -11,7 +11,7 @@
 - Transkripsi di **Replicate** (default `victor-upmeet/whisperx`, large-v3): cepat, timestamp per segmen, pemisah pembicara opsional.
 - Antrean + beberapa job paralel; tombol Batalkan benar-benar membatalkan prediction di Replicate (berhenti ditagih).
 - History + cari + ganti nama + download .txt + salin cepat.
-- Login password; **API key disimpan terenkripsi (AES-256-GCM) di DB**, diatur dari menu ⚙️ Pengaturan — tidak ada key di kode/.env/browser.
+- Login **Google OAuth** dibatasi `@zero-one-group.com` (akun per orang, role admin/member, history per pengguna; admin kelola user di menu 👥 Pengguna). Tanpa Google = fallback password; **API key disimpan terenkripsi (AES-256-GCM) di DB**, diatur dari menu ⚙️ Pengaturan — tidak ada key di kode/.env/browser.
 - Biaya: dibayar per pemakaian di akun Replicate kamu (sekitar sen per rapat; cek halaman model).
 
 ## 🚀 Quick Start
@@ -25,6 +25,8 @@ set -a; . ./.env; set +a
 venv/bin/streamlit run app.py           # http://127.0.0.1:8502
 ```
 
+Login Google: buat OAuth Client (Web) di Google Cloud Console, redirect URI `https://<domain>/oauth2callback`, salin `.streamlit/secrets.toml.example` ke `.streamlit/secrets.toml` dan isi. Admin pertama dari `VT_ADMIN_EMAILS`.
+
 Buka app → **⚙️ Pengaturan** → tempel Replicate API token (replicate.com/account/api-tokens) → Simpan.
 `ffmpeg` dipakai dari sistem; kalau tidak ada, otomatis pakai `imageio-ffmpeg`.
 
@@ -34,7 +36,9 @@ Service systemd: `deploy/voicetranscribe.service`. Domain: Cloudflare Tunnel →
 
 | Variabel | Default | Keterangan |
 |---|---|---|
-| `VT_PASSWORD` | kosong | Password login (kosong = tanpa login; jangan di publik) |
+| `VT_ALLOWED_DOMAIN` | `zero-one-group.com` | Domain email yang boleh masuk |
+| `VT_ADMIN_EMAILS` | kosong | Admin awal (pisah koma) |
+| `VT_PASSWORD` | kosong | Fallback bila Google belum dikonfigurasi |
 | `VT_SECRET_KEY` | kosong | Master key enkripsi API key di DB |
 | `VT_DATA_DIR` | `./data` | DB & upload |
 | `VT_REPLICATE_MODEL` | `victor-upmeet/whisperx` | Bisa diubah dari Pengaturan |
